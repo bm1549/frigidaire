@@ -150,10 +150,10 @@ it could not be read, which means "unknown", not "supports nothing". It tells mo
 not complete (a Telica portable AC takes `displayLight` without listing it), so the reported
 state stays the source of truth.
 
-A Telica portable AC has no ECO mode: `Mode.AUTO` is still sent as ECO, which it ignores. Its
-automatic mode is `Mode.SMART`, which its capabilities list; choose it when
-`capability_values(Setting.MODE)` holds `SMART` and not `ECO`. SMART picks its own setpoint, so
-`set_mode` does not re-send one after a cold start. `set_display_light` sends a plain `ON`/`OFF` to
+A Telica portable AC has no ECO mode; its automatic mode is `Mode.SMART`. `set_mode(Mode.AUTO)`
+sends SMART to an air conditioner whose capabilities list SMART and not ECO, and ECO to every
+other air conditioner, including one whose capabilities are unknown. SMART picks its own setpoint,
+so `set_mode` does not re-send one after a cold start. `set_display_light` sends a plain `ON`/`OFF` to
 a model that reports its display light that way, and `set_sound` turns its beeps on or off.
 
 ## Sessions and the active-session cap

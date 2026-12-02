@@ -7,6 +7,8 @@ check that each client sends exactly these plans.
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 
 from frigidaire import Action, Appliance, Component, FanSpeed, FrigidaireException, Mode, Power, Unit
@@ -230,6 +232,32 @@ def test_smart_from_off_does_not_resend_the_setpoint() -> None:
     assert _flat(plan) == [{"executeCommand": "ON"}, {"mode": "SMART"}]
 
 
-def test_auto_is_still_eco_on_a_telica() -> None:
-    """Choosing SMART is the caller's decision, from the capabilities; AUTO keeps meaning ECO."""
-    assert _flat(plan_set_mode(_telica(), Mode.AUTO)) == [{"executeCommand": "ON"}, {"mode": "ECO"}]
+def _with_modes(appliance: Appliance, *modes: str) -> Appliance:
+    record = copy.deepcopy(appliance.raw)
+    record["applianceData"]["capabilities"] = {"mode": {"access": "readwrite", "values": {m: {} for m in modes}}}
+    return Appliance(record)
+
+
+def test_auto_is_smart_on_an_ac_that_lists_smart_and_not_eco() -> None:
+    telica = _with_modes(_telica(), "SMART", "COOL", "DRY", "FANONLY", "OFF")
+    assert _flat(plan_set_mode(telica, Mode.AUTO)) == [{"executeCommand": "ON"}, {"mode": "SMART"}]
+
+
+def test_auto_from_off_as_smart_does_not_resend_the_setpoint() -> None:
+    telica = _with_modes(_telica(applianceState="off", targetTemperatureC=16), "smart", "cool")
+    assert _flat(plan_set_mode(telica, Mode.AUTO)) == [{"executeCommand": "ON"}, {"mode": "SMART"}]
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [None, (), ("COOL", "ECO"), ("SMART", "ECO", "COOL")],
+    ids=["unknown", "empty", "eco-only", "both"],
+)
+def test_auto_stays_eco_unless_the_ac_lists_smart_and_not_eco(modes: tuple[str, ...] | None) -> None:
+    appliance = _telica() if modes is None else _with_modes(_telica(), *modes)
+    assert _flat(plan_set_mode(appliance, Mode.AUTO)) == [{"executeCommand": "ON"}, {"mode": "ECO"}]
+
+
+def test_auto_on_a_dehumidifier_ignores_the_capabilities() -> None:
+    dh = _with_modes(_dh(), "SMART", "DRY")
+    assert _flat(plan_set_mode(dh, Mode.AUTO)) == [{"mode": "AUTO"}]
