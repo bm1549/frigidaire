@@ -769,9 +769,10 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
     ignores; its energy-saving mode is ECO.
 
     A Telica portable AC (GHPC142AA1) has no ECO: it answers ECO with 200 and stays in its
-    mode. Its automatic mode is SMART, which its capabilities list and ECO they do not, so a
-    caller picks SMART from ``Appliance.capability_values(Setting.MODE)``. SMART picks its own
-    setpoint (the capabilities disable targetTemperature there), so none is re-sent for it.
+    mode. Its automatic mode is SMART, which its capabilities list and ECO they do not, so
+    Mode.AUTO is sent as SMART to an AC whose capabilities list SMART and not ECO, and as ECO
+    otherwise, including when the capabilities are unknown. SMART picks its own setpoint (the
+    capabilities disable targetTemperature there), so none is re-sent for it.
 
     Dehumidifiers: power-on is sent first only when the appliance reports that it is off.
     """
@@ -780,7 +781,7 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
 
     if appliance.destination is Destination.AIR_CONDITIONER:
         if mode is Mode.AUTO:
-            mode = Mode.ECO
+            mode = _ac_automatic_mode(appliance)
         was_off = appliance.state is ApplianceState.OFF or appliance.mode is Mode.OFF
         plan = plan_set_power(appliance, True) + [Action.set_mode(mode)]
         target = appliance.target_temperature
@@ -790,6 +791,12 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
 
     plan = plan_set_power(appliance, True) if appliance.state is ApplianceState.OFF else []
     return plan + [Action.set_mode(mode)]
+
+
+def _ac_automatic_mode(appliance: Appliance) -> Mode:
+    """SMART for an AC that lists SMART and not ECO (a Telica portable AC), otherwise ECO."""
+    listed = appliance.capability_values(Setting.MODE) or frozenset()
+    return Mode.SMART if Mode.SMART.value in listed and Mode.ECO.value not in listed else Mode.ECO
 
 
 def plan_set_temperature(appliance: Appliance, temperature: int, unit: Unit | None = None) -> list[list[Component]]:

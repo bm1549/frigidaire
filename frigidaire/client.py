@@ -3,7 +3,7 @@
 ``AsyncFrigidaire`` owns everything that does not depend on how the account is reached: parsing
 records into :class:`~frigidaire.model.Appliance` snapshots and sending the command plans from
 :mod:`frigidaire.model`, which encode the appliances' ordering quirks (power-on first, setpoint
-last, Dry before a humidity target, an AC's "auto" is ECO). It sends one property per request, so
+last, Dry before a humidity target, an AC's "auto" is ECO or SMART). It sends one property per request, so
 those quirks behave the same on every backend.
 """
 
