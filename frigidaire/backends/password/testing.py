@@ -21,7 +21,8 @@ class FakeFrigidaire(Frigidaire):
     """A ``Frigidaire`` with no HTTP: canned records in, recorded commands out.
 
     It replaces only the transport, so the real command plans and parsing run unchanged.
-    ``error`` is raised by the next fetch when set. ``commands`` lists every
+    A record's capabilities list is the one it carries, if any (``with_capabilities``); none is
+    fetched. ``error`` is raised by the next fetch when set. ``commands`` lists every
     ``(setting, value)`` pair sent, in order. ``fetch_count`` counts appliance-list fetch
     attempts, failed ones included.
     """
@@ -55,6 +56,10 @@ class FakeFrigidaire(Frigidaire):
         if self.error is not None:
             raise self.error
         return [copy.deepcopy(record) for record in self.records.values()]
+
+    def _attach_capabilities(self, records: list[dict]) -> list[dict]:
+        # No HTTP: a record serves capabilities only when it carries them (see with_capabilities).
+        return records
 
     def execute_action(self, appliance: Appliance, action: list[Component]) -> None:
         self.commands.extend((component.name, component.value) for component in action)

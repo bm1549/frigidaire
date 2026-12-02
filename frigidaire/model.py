@@ -99,6 +99,7 @@ class Setting(str, Enum):
     TARGET_TEMPERATURE_C = "targetTemperatureC"
     TARGET_TEMPERATURE_F = "targetTemperatureF"
     TEMPERATURE_REPRESENTATION = "temperatureRepresentation"
+    SOUND_VOLUME = "soundVolume"  # 0 (silent) or 1, on Telica portable ACs
 
     # Humidifier
     CLEAN_AIR_MODE = "cleanAirMode"
@@ -140,6 +141,7 @@ class Detail(str, Enum):
     TARGET_TEMPERATURE_C = "targetTemperatureC"
     TARGET_TEMPERATURE_F = "targetTemperatureF"
     TEMPERATURE_REPRESENTATION = "temperatureRepresentation"
+    SOUND_VOLUME = "soundVolume"
 
     # Air quality, on models with a particulate sensor. Units are µg/m³.
     PM1 = "pm1"
@@ -237,6 +239,7 @@ class FanSpeed(CaseInsensitiveEnum):
     HIGH = "HIGH"
     # Air Conditioner
     AUTO = "AUTO"
+    QUIET = "QUIET"  # Telica portable ACs list it in their capabilities and take it
 
 
 class Component:
@@ -284,6 +287,15 @@ class Action:
     @classmethod
     def set_display_light(cls, display_light: DisplayLight) -> list[Component]:
         return [Component(Setting.DISPLAY_LIGHT, display_light)]
+
+    @classmethod
+    def set_display_light_plain(cls, on: bool) -> list[Component]:
+        """For models that report the display light as a plain on/off (Telica portable ACs)."""
+        return [Component(Setting.DISPLAY_LIGHT, "ON" if on else "OFF")]
+
+    @classmethod
+    def set_sound(cls, on: bool) -> list[Component]:
+        return [Component(Setting.SOUND_VOLUME, 1 if on else 0)]
 
     @classmethod
     def set_clean_air_mode(cls, on: bool) -> list[Component]:
@@ -453,6 +465,34 @@ class Appliance:
     def _on_off(self, key: Detail) -> bool | None:
         return _parse_on_off(self.reported.get(key))
 
+    # --- capabilities ---
+
+    @property
+    def capabilities(self) -> dict | None:
+        """What the appliance lists as settable, as the cloud sends it: for each setting (a wire
+        key such as ``fanSpeedSetting``) its access, type, and allowed values or range.
+
+        ``None`` when the backend could not read the list, which is not the same as an empty one:
+        treat it as "unknown", not "supports nothing". The list tells models apart (a Telica
+        portable AC lists mode ``SMART`` and fan speed ``QUIET`` but no ``ECO``) but is not
+        complete: a Telica takes ``displayLight`` without listing it. The reported state stays
+        the source of truth for what a model has.
+        """
+        capabilities = (self.raw.get("applianceData") or {}).get("capabilities")
+        return capabilities if isinstance(capabilities, dict) else None
+
+    def capability_values(self, setting: str) -> frozenset[str] | None:
+        """The values the capabilities list for one setting (a ``Setting`` or wire key), upper-cased.
+
+        ``None`` when the capabilities are unknown, or do not list the setting with a set of
+        values (it is absent, or a number range such as ``soundVolume``).
+        """
+        entry = (self.capabilities or {}).get(setting)
+        values = entry.get("values") if isinstance(entry, dict) else None
+        if not isinstance(values, dict):
+            return None
+        return frozenset(str(value).upper() for value in values)
+
     # --- operating state ---
 
     @property
@@ -592,7 +632,28 @@ class Appliance:
     @property
     def display_light(self) -> bool | None:
         light = self._enum(DisplayLight, Detail.DISPLAY_LIGHT)
-        return None if light is None else light is DisplayLight.ON
+        if light is not None:
+            return light is DisplayLight.ON
+        # Telica portable ACs report a plain "on"/"off" instead.
+        return self._on_off(Detail.DISPLAY_LIGHT)
+
+    @property
+    def display_light_is_plain(self) -> bool:
+        """True when the display light is reported as a plain on/off, which is then also what the
+        appliance takes: a Telica answers DISPLAY_LIGHT_0 with 400 ocp_020300 and turns its
+        display off for OFF. Dehumidifiers report DISPLAY_LIGHT_1/_0 and refuse plain ON/OFF."""
+        return self._enum(DisplayLight, Detail.DISPLAY_LIGHT) is None and self._on_off(Detail.DISPLAY_LIGHT) is not None
+
+    @property
+    def sound_on(self) -> bool | None:
+        """Beeps on (soundVolume 1) or silent (0), on models that report it (Telica portable ACs)."""
+        value = self.get(Detail.SOUND_VOLUME)
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            return float(value) > 0
+        except ValueError:
+            return None
 
     @property
     def clean_air_mode(self) -> bool | None:
@@ -707,6 +768,11 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
     setpoint is re-sent last. Mode.AUTO is a dehumidifier value that an AC silently
     ignores; its energy-saving mode is ECO.
 
+    A Telica portable AC (GHPC142AA1) has no ECO: it answers ECO with 200 and stays in its
+    mode. Its automatic mode is SMART, which its capabilities list and ECO they do not, so a
+    caller picks SMART from ``Appliance.capability_values(Setting.MODE)``. SMART picks its own
+    setpoint (the capabilities disable targetTemperature there), so none is re-sent for it.
+
     Dehumidifiers: power-on is sent first only when the appliance reports that it is off.
     """
     if mode is Mode.OFF:
@@ -718,7 +784,7 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
         was_off = appliance.state is ApplianceState.OFF or appliance.mode is Mode.OFF
         plan = plan_set_power(appliance, True) + [Action.set_mode(mode)]
         target = appliance.target_temperature
-        if was_off and target is not None:
+        if was_off and target is not None and mode is not Mode.SMART:
             plan += plan_set_temperature(appliance, int(target))
         return plan
 
@@ -755,7 +821,16 @@ def plan_set_ui_lock(appliance: Appliance, on: bool) -> list[list[Component]]:
 
 
 def plan_set_display_light(appliance: Appliance, on: bool) -> list[list[Component]]:
+    """Sends the vocabulary the appliance reports: plain ON/OFF to a model that reports a plain
+    on/off (a Telica portable AC), DISPLAY_LIGHT_1/_0 otherwise (dehumidifiers refuse plain ON/OFF)."""
+    if appliance.display_light_is_plain:
+        return [Action.set_display_light_plain(on)]
     return [Action.set_display_light(DisplayLight.ON if on else DisplayLight.OFF)]
+
+
+def plan_set_sound(appliance: Appliance, on: bool) -> list[list[Component]]:
+    """Beeps on (soundVolume 1) or silent (0), on models that report soundVolume (Telica portable ACs)."""
+    return [Action.set_sound(on)]
 
 
 def plan_set_clean_air_mode(appliance: Appliance, on: bool) -> list[list[Component]]:

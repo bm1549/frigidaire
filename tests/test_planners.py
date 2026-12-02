@@ -18,6 +18,7 @@ from frigidaire.model import (
     plan_set_mode,
     plan_set_power,
     plan_set_sleep_mode,
+    plan_set_sound,
     plan_set_start_time,
     plan_set_stop_time,
     plan_set_temperature,
@@ -192,3 +193,43 @@ def test_planning_does_not_touch_the_snapshot() -> None:
     plan_set_humidity(_dh(), 50)
 
     assert appliance.reported == before
+
+
+# Telica portable AC (GHPC142AA1), measured 2026-11: the cloud answered displayLight
+# DISPLAY_LIGHT_0 with 400 ocp_020300 and plain OFF turned the display off; mode ECO got 200
+# and the unit stayed in COOL, SMART switched it; QUIET and soundVolume were taken.
+
+
+def _telica(**reported) -> Appliance:
+    base = {"applianceState": "running", "mode": "cool", "temperatureRepresentation": "celsius"}
+    return Appliance(make_raw_appliance("Telica", appliance_id="AC1", reported={**base, **reported}))
+
+
+def test_display_light_sends_plain_on_off_to_an_appliance_that_reports_it() -> None:
+    assert _flat(plan_set_display_light(_telica(displayLight="on"), False)) == [{"displayLight": "OFF"}]
+    assert _flat(plan_set_display_light(_telica(displayLight="off"), True)) == [{"displayLight": "ON"}]
+
+
+def test_display_light_without_a_plain_reading_keeps_display_light_values() -> None:
+    assert _flat(plan_set_display_light(_telica(), True)) == [{"displayLight": "DISPLAY_LIGHT_1"}]
+    assert _flat(plan_set_display_light(_dh(displayLight="DISPLAY_LIGHT_1"), False)) == [
+        {"displayLight": "DISPLAY_LIGHT_0"}
+    ]
+
+
+def test_quiet_fan_speed_and_sound() -> None:
+    assert _flat(plan_set_fan_speed(_telica(), FanSpeed.QUIET)) == [{"fanSpeedSetting": "QUIET"}]
+    assert _flat(plan_set_sound(_telica(), True)) == [{"soundVolume": 1}]
+    assert _flat(plan_set_sound(_telica(), False)) == [{"soundVolume": 0}]
+
+
+def test_smart_from_off_does_not_resend_the_setpoint() -> None:
+    """SMART picks its own setpoint; the capabilities disable targetTemperature in SMART."""
+    plan = plan_set_mode(_telica(applianceState="off", targetTemperatureC=16), Mode.SMART)
+
+    assert _flat(plan) == [{"executeCommand": "ON"}, {"mode": "SMART"}]
+
+
+def test_auto_is_still_eco_on_a_telica() -> None:
+    """Choosing SMART is the caller's decision, from the capabilities; AUTO keeps meaning ECO."""
+    assert _flat(plan_set_mode(_telica(), Mode.AUTO)) == [{"executeCommand": "ON"}, {"mode": "ECO"}]

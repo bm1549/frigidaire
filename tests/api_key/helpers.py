@@ -21,6 +21,7 @@ from electrolux_group_developer_sdk.client import client_util
 from electrolux_group_developer_sdk.client.rate_limiter import RateLimiter
 
 from frigidaire import ApiKeyBackend
+from tests.contract import CAPABILITIES
 
 API = "https://api.developer.electrolux.one/api/v1"
 APPLIANCES_URL = f"{API}/appliances"
@@ -111,7 +112,7 @@ def info_payload(record: dict) -> dict:
             "variant": "A1",
             "colour": "WHITE",
         },
-        "capabilities": {"mode": {"access": "readwrite", "type": "string", "values": {"COOL": {}, "DRY": {}}}},
+        "capabilities": copy.deepcopy(CAPABILITIES),
     }
 
 

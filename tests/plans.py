@@ -40,6 +40,7 @@ COMMANDS: list[tuple[str, Appliance, tuple, Planner]] = [
     ("set_vertical_swing", OFF_AC, (True,), m.plan_set_vertical_swing),
     ("set_ui_lock", OFF_AC, (False,), m.plan_set_ui_lock),
     ("set_display_light", OFF_DH, (False,), m.plan_set_display_light),
+    ("set_sound", OFF_AC, (False,), m.plan_set_sound),
     ("set_clean_air_mode", OFF_DH, (True,), m.plan_set_clean_air_mode),
     ("set_start_time", OFF_AC, (1800,), m.plan_set_start_time),
     ("set_stop_time", OFF_AC, (3600,), m.plan_set_stop_time),

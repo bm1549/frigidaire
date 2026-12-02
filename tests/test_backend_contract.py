@@ -16,12 +16,12 @@ from pathlib import Path
 import pytest
 
 from frigidaire import Appliance, Backend, FrigidaireException, Mode
-from frigidaire.testing import DEHUMIDIFIER, FakeBackend
-from tests.contract import IDS, RECORDS, Case, CaseFactory
+from frigidaire.testing import DEHUMIDIFIER, FakeBackend, with_capabilities
+from tests.contract import CAPABILITIES, IDS, RECORDS, Case, CaseFactory
 
 
 def _fake(live: bool) -> Case:
-    backend = FakeBackend(RECORDS, supports_live_updates=live)
+    backend = FakeBackend([with_capabilities(r, CAPABILITIES) for r in RECORDS], supports_live_updates=live)
     return Case(backend, lambda: list(backend.sent))
 
 
@@ -72,6 +72,14 @@ async def test_fetch_records_returns_internal_records(case: Case) -> None:
         assert isinstance(record["properties"]["reported"], dict)
         assert Appliance(record).destination is not None
     assert [r["properties"]["reported"] for r in records] == [r["properties"]["reported"] for r in RECORDS]
+
+
+async def test_records_carry_the_capabilities_list(case: Case) -> None:
+    await case.backend.connect()
+    for _ in range(2):  # read once and kept, then served again
+        records = await case.backend.fetch_records()
+        assert [Appliance(r).capabilities for r in records] == [CAPABILITIES] * len(IDS)
+    assert Appliance(await case.backend.fetch_record("DH-1")).capabilities == CAPABILITIES
 
 
 async def test_fetch_records_returns_fresh_copies(case: Case) -> None:
