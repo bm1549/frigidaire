@@ -25,6 +25,7 @@ from ...model import (
     plan_set_mode,
     plan_set_power,
     plan_set_sleep_mode,
+    plan_set_sound,
     plan_set_start_time,
     plan_set_stop_time,
     plan_set_temperature,
@@ -50,14 +51,15 @@ class Frigidaire(PasswordTransport):
     def get_appliances(self) -> list[Appliance]:
         """
         Fetch every appliance on the account, with its current reported state, in one request.
-        Will authenticate if the request fails.
+        Will authenticate if the request fails. The first fetch that sees an appliance also reads
+        its capabilities list (``Appliance.capabilities``), once.
 
         Appliances of a type this library cannot place are skipped with a warning, as are
         malformed records.
         :return: A fresh snapshot of each appliance
         """
         _LOGGER.debug("Listing appliances")
-        return self._with_reauth(lambda: parse_appliances(self._fetch_raw_appliances()))
+        return parse_appliances(self._attach_capabilities(self._with_reauth(self._fetch_raw_appliances)))
 
     def execute_action(self, appliance: Appliance, action: list[Component]) -> None:
         """
@@ -107,6 +109,9 @@ class Frigidaire(PasswordTransport):
 
     def set_display_light(self, appliance: Appliance, on: bool) -> None:
         self._send_plan(appliance, plan_set_display_light(appliance, on))
+
+    def set_sound(self, appliance: Appliance, on: bool) -> None:
+        self._send_plan(appliance, plan_set_sound(appliance, on))
 
     def set_clean_air_mode(self, appliance: Appliance, on: bool) -> None:
         self._send_plan(appliance, plan_set_clean_air_mode(appliance, on))

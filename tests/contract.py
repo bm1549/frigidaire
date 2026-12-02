@@ -17,6 +17,9 @@ RECORDS = [LEGACY_AC, DEHUMIDIFIER]
 """The two appliances every case serves, with the same ``properties.reported``."""
 IDS = [r["applianceId"] for r in RECORDS]
 
+CAPABILITIES = {"mode": {"access": "readwrite", "type": "string", "values": {"COOL": {}, "DRY": {}}}}
+"""The capabilities list every case serves for each appliance, however its backend reads it."""
+
 
 @dataclass
 class Case:

@@ -27,6 +27,7 @@ from .model import (
     plan_set_mode,
     plan_set_power,
     plan_set_sleep_mode,
+    plan_set_sound,
     plan_set_start_time,
     plan_set_stop_time,
     plan_set_temperature,
@@ -156,6 +157,9 @@ class AsyncFrigidaire:
 
     async def set_display_light(self, appliance: Appliance, on: bool) -> None:
         await self._send_plan(appliance, plan_set_display_light(appliance, on))
+
+    async def set_sound(self, appliance: Appliance, on: bool) -> None:
+        await self._send_plan(appliance, plan_set_sound(appliance, on))
 
     async def set_clean_air_mode(self, appliance: Appliance, on: bool) -> None:
         await self._send_plan(appliance, plan_set_clean_air_mode(appliance, on))

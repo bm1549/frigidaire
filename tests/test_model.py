@@ -13,6 +13,7 @@ from frigidaire import (
     FanSpeed,
     FilterState,
     Mode,
+    Setting,
     Unit,
 )
 from tests.conftest import make_raw_appliance as _raw
@@ -367,3 +368,36 @@ def test_sound_on() -> None:
     assert Appliance(_raw("Telica", reported={"soundVolume": 0})).sound_on is False
     assert Appliance(_raw("Telica", reported={})).sound_on is None
     assert Appliance(_raw("Telica", reported={"soundVolume": "loud"})).sound_on is None
+
+
+def test_capabilities_are_unknown_until_a_backend_reads_them() -> None:
+    assert Appliance(_raw("Telica")).capabilities is None
+    assert Appliance(_raw("Telica")).capability_values(Setting.FAN_SPEED) is None
+
+
+def test_capabilities_and_their_values() -> None:
+    raw = _raw("Telica")
+    raw["applianceData"]["capabilities"] = {
+        "fanSpeedSetting": {"access": "readwrite", "type": "string", "values": {"auto": {}, "QUIET": {}}},
+        "soundVolume": {"access": "readwrite", "type": "number", "max": 1, "min": 0, "step": 1},
+    }
+    appliance = Appliance(raw)
+
+    assert appliance.capabilities == raw["applianceData"]["capabilities"]
+    assert appliance.capability_values(Setting.FAN_SPEED) == {"AUTO", "QUIET"}
+    assert FanSpeed.QUIET.value in (appliance.capability_values("fanSpeedSetting") or ())
+    assert appliance.capability_values(Setting.SOUND_VOLUME) is None  # a range, not values
+    assert appliance.capability_values(Setting.MODE) is None  # not listed
+
+
+def test_an_empty_capabilities_list_is_known_and_empty() -> None:
+    raw = _raw("Telica")
+    raw["applianceData"]["capabilities"] = {}
+    assert Appliance(raw).capabilities == {}
+
+
+@pytest.mark.parametrize("malformed", [[], "SMART", None])
+def test_malformed_capabilities_are_unknown(malformed: object) -> None:
+    raw = _raw("Telica")
+    raw["applianceData"]["capabilities"] = malformed
+    assert Appliance(raw).capabilities is None

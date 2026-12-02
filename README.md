@@ -139,6 +139,23 @@ client). Both `mode` and `mode_state` recognize `HEAT` regardless of firmware ca
 depends on the appliance; recognizing the wire value does not imply that every air conditioner
 supports heating.
 
+### Capabilities
+
+`appliance.capabilities` is the list the cloud gives for each appliance: for each setting (a wire
+key such as `fanSpeedSetting`) its access, type, and allowed values or range.
+`appliance.capability_values(Setting.FAN_SPEED)` returns the allowed values, upper-cased, so
+`"QUIET" in (ac.capability_values(Setting.FAN_SPEED) or ())` tells whether to offer `FanSpeed.QUIET`.
+Both backends read the list once per appliance and attach it to every snapshot. It is `None` when
+it could not be read, which means "unknown", not "supports nothing". It tells models apart but is
+not complete (a Telica portable AC takes `displayLight` without listing it), so the reported
+state stays the source of truth.
+
+A Telica portable AC has no ECO mode: `Mode.AUTO` is still sent as ECO, which it ignores. Its
+automatic mode is `Mode.SMART`, which its capabilities list; choose it when
+`capability_values(Setting.MODE)` holds `SMART` and not `ECO`. SMART picks its own setpoint, so
+`set_mode` does not re-send one after a cold start. `set_display_light` sends a plain `ON`/`OFF` to
+a model that reports its display light that way, and `set_sound` turns its beeps on or off.
+
 ## Sessions and the active-session cap
 
 Electrolux caps the number of active sessions per account (`cas_3403`). Pass a `session_store`
@@ -161,7 +178,9 @@ state, for example a target humidity outside Dry mode.
 
 `frigidaire.testing` ships fakes for both clients and real sample records for a legacy window AC
 (`LEGACY_AC`), a newer portable AC (`TELICA_AC`) and a dehumidifier (`DEHUMIDIFIER`), with
-`with_reported(record, **changes)` to vary them.
+`with_reported(record, **changes)` to vary them. `with_capabilities(record, TELICA_CAPABILITIES)`
+gives a record a capabilities list (a real one from a Telica portable AC); every fake serves the
+list a record carries and fetches none.
 
 - `FakeFrigidaire(records)` is the sync `Frigidaire` with the HTTP layer replaced, unchanged from
   1.0: it serves canned appliance records and records every `(setting, value)` it would have sent

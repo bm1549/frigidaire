@@ -465,6 +465,34 @@ class Appliance:
     def _on_off(self, key: Detail) -> bool | None:
         return _parse_on_off(self.reported.get(key))
 
+    # --- capabilities ---
+
+    @property
+    def capabilities(self) -> dict | None:
+        """What the appliance lists as settable, as the cloud sends it: for each setting (a wire
+        key such as ``fanSpeedSetting``) its access, type, and allowed values or range.
+
+        ``None`` when the backend could not read the list, which is not the same as an empty one:
+        treat it as "unknown", not "supports nothing". The list tells models apart (a Telica
+        portable AC lists mode ``SMART`` and fan speed ``QUIET`` but no ``ECO``) but is not
+        complete: a Telica takes ``displayLight`` without listing it. The reported state stays
+        the source of truth for what a model has.
+        """
+        capabilities = (self.raw.get("applianceData") or {}).get("capabilities")
+        return capabilities if isinstance(capabilities, dict) else None
+
+    def capability_values(self, setting: str) -> frozenset[str] | None:
+        """The values the capabilities list for one setting (a ``Setting`` or wire key), upper-cased.
+
+        ``None`` when the capabilities are unknown, or do not list the setting with a set of
+        values (it is absent, or a number range such as ``soundVolume``).
+        """
+        entry = (self.capabilities or {}).get(setting)
+        values = entry.get("values") if isinstance(entry, dict) else None
+        if not isinstance(values, dict):
+            return None
+        return frozenset(str(value).upper() for value in values)
+
     # --- operating state ---
 
     @property
@@ -740,6 +768,11 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
     setpoint is re-sent last. Mode.AUTO is a dehumidifier value that an AC silently
     ignores; its energy-saving mode is ECO.
 
+    A Telica portable AC (GHPC142AA1) has no ECO: it answers ECO with 200 and stays in its
+    mode. Its automatic mode is SMART, which its capabilities list and ECO they do not, so a
+    caller picks SMART from ``Appliance.capability_values(Setting.MODE)``. SMART picks its own
+    setpoint (the capabilities disable targetTemperature there), so none is re-sent for it.
+
     Dehumidifiers: power-on is sent first only when the appliance reports that it is off.
     """
     if mode is Mode.OFF:
@@ -751,7 +784,7 @@ def plan_set_mode(appliance: Appliance, mode: Mode) -> list[list[Component]]:
         was_off = appliance.state is ApplianceState.OFF or appliance.mode is Mode.OFF
         plan = plan_set_power(appliance, True) + [Action.set_mode(mode)]
         target = appliance.target_temperature
-        if was_off and target is not None:
+        if was_off and target is not None and mode is not Mode.SMART:
             plan += plan_set_temperature(appliance, int(target))
         return plan
 
@@ -788,7 +821,16 @@ def plan_set_ui_lock(appliance: Appliance, on: bool) -> list[list[Component]]:
 
 
 def plan_set_display_light(appliance: Appliance, on: bool) -> list[list[Component]]:
+    """Sends the vocabulary the appliance reports: plain ON/OFF to a model that reports a plain
+    on/off (a Telica portable AC), DISPLAY_LIGHT_1/_0 otherwise (dehumidifiers refuse plain ON/OFF)."""
+    if appliance.display_light_is_plain:
+        return [Action.set_display_light_plain(on)]
     return [Action.set_display_light(DisplayLight.ON if on else DisplayLight.OFF)]
+
+
+def plan_set_sound(appliance: Appliance, on: bool) -> list[list[Component]]:
+    """Beeps on (soundVolume 1) or silent (0), on models that report soundVolume (Telica portable ACs)."""
+    return [Action.set_sound(on)]
 
 
 def plan_set_clean_air_mode(appliance: Appliance, on: bool) -> list[list[Component]]:

@@ -7,6 +7,7 @@ on a worker thread, and the synchronous ``Frigidaire`` client of 1.x extends it.
 
 from __future__ import annotations
 
+import copy
 import gzip
 import json
 import logging
@@ -50,6 +51,9 @@ SESSION_CAP_ERROR_CODE = "cas_3403"
 # Gigya login errorCodes that mean the credentials are rejected: invalid loginID or
 # password, and account disabled. Anything else is treated as transient.
 _CREDENTIAL_ERROR_CODES = frozenset({403042, 403041})
+
+# Statuses that mean an appliance has no capabilities list, so it is not asked for one again.
+_NO_CAPABILITIES_STATUSES = frozenset({400, 404, 405})
 
 # Limiters are keyed by account so multiple Frigidaire instances for the same
 # account share spacing — without this, a config-flow re-validation that runs
@@ -414,11 +418,60 @@ class PasswordTransport:
     def get_appliances_raw(self) -> list[dict]:
         """
         Fetch every appliance record on the account, with its current reported state, in one
-        request. Will authenticate if the request fails.
+        request. Will authenticate if the request fails. The first fetch that sees an appliance
+        also reads its capabilities list; see :meth:`_attach_capabilities`.
         :return: The raw records, unparsed
         """
         _LOGGER.debug("Listing appliances")
-        return self._with_reauth(self._fetch_raw_appliances)
+        return self._attach_capabilities(self._with_reauth(self._fetch_raw_appliances))
+
+    def _fetch_raw_capabilities(self, appliance_id: str) -> dict | None:
+        """One appliance's capabilities list, in one request, or ``None`` when it has none."""
+        result = self.get_request(
+            self.regional_base_url,
+            f"/appliance/api/v2/appliances/{appliance_id}/capabilities",
+            self.get_headers_frigidaire("GET", include_bearer_token=True),
+        )
+        if not isinstance(result, dict):
+            raise FrigidaireException(f"Unexpected capabilities response: {type(result).__name__}")
+        return result
+
+    def _attach_capabilities(self, records: list[dict]) -> list[dict]:
+        """Put each appliance's capabilities list in ``applianceData["capabilities"]``.
+
+        The list does not change, so it is read once per appliance and kept for the life of this
+        transport. Best-effort: a failed read leaves the key out, so ``Appliance.capabilities`` is
+        ``None`` ("unknown"), and never fails the fetch. A read that failed for a reason that may
+        pass (a timeout, a 5xx, the session cap) is tried again on the next fetch; a 400, 404 or
+        405 means the appliance has no list, and is not asked again. Reads are never retried and
+        never re-authenticate: the appliance list was just fetched on this session, and every new
+        session counts towards the account's cap (cas_3403). A record that already carries
+        capabilities is left as it is.
+        """
+        cache: dict[str, dict | None] = self.__dict__.setdefault("_capabilities", {})
+        for record in records:
+            data = record.get("applianceData") if isinstance(record, dict) else None
+            appliance_id = record.get("applianceId") if isinstance(record, dict) else None
+            if not isinstance(data, dict) or not isinstance(appliance_id, str) or "capabilities" in data:
+                continue
+            if appliance_id not in cache:
+                try:
+                    cache[appliance_id] = self._fetch_raw_capabilities(appliance_id)
+                except FrigidaireException as exc:
+                    permanent = exc.status_code in _NO_CAPABILITIES_STATUSES
+                    if permanent:
+                        cache[appliance_id] = None
+                    _LOGGER.warning(
+                        "Could not read the capabilities of appliance %s (status %s); %s",
+                        appliance_id,
+                        exc.status_code,
+                        "it has none" if permanent else "will retry on the next fetch",
+                    )
+                    continue
+            capabilities = cache[appliance_id]
+            if capabilities is not None:
+                data["capabilities"] = copy.deepcopy(capabilities)
+        return records
 
     def send_command(self, appliance_id: str, key: str, value: Any) -> None:
         """

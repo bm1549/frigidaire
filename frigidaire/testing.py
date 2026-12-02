@@ -9,7 +9,8 @@
   1.0. It belongs to the password backend and is imported from there on first use, so this module
   imports no backend.
 - ``LEGACY_AC``, ``TELICA_AC`` and ``DEHUMIDIFIER`` are real sample records; ``with_reported``
-  varies them.
+  varies them. ``TELICA_CAPABILITIES`` is a real capabilities list; ``with_capabilities`` puts a
+  list in a record, which is how every fake serves ``Appliance.capabilities``.
 """
 
 from __future__ import annotations
@@ -78,6 +79,27 @@ TELICA_AC: dict = {
     "connectionState": "Connected",
 }
 
+# Cut down from what a Telica portable AC (GHPC142AA1, cool-only) listed, 2026-11: setting names
+# and allowed values only. It lists no ECO mode and no displayLight, although it takes plain
+# displayLight ON/OFF. Add it to a record with with_capabilities().
+TELICA_CAPABILITIES: dict = {
+    "mode": {
+        "access": "readwrite",
+        "type": "string",
+        "values": {"SMART": {}, "COOL": {}, "DRY": {}, "FANONLY": {}, "OFF": {"disabled": True}},
+    },
+    "fanSpeedSetting": {
+        "access": "readwrite",
+        "type": "string",
+        "values": {"AUTO": {}, "QUIET": {}, "LOW": {}, "MIDDLE": {}, "HIGH": {}},
+    },
+    "sleepMode": {"access": "readwrite", "type": "string", "values": {"OFF": {}, "ON": {}}},
+    "verticalSwing": {"access": "readwrite", "type": "string", "values": {"OFF": {}, "ON": {}}},
+    "soundVolume": {"access": "readwrite", "type": "number", "max": 1, "min": 0, "step": 1},
+    "targetTemperatureC": {"access": "readwrite", "type": "temperature", "max": 32, "min": 16, "step": 1},
+    "filterState": {"access": "read", "type": "string", "values": {"GOOD": {}, "CLEAN": {}}},
+}
+
 DEHUMIDIFIER: dict = {
     "applianceId": "DH-1",
     "applianceData": {"modelName": "DH", "applianceName": "Basement Dehumidifier"},
@@ -105,6 +127,13 @@ def with_reported(record: dict, **changes: Any) -> dict:
     """Return a deep copy of ``record`` with ``properties.reported`` keys replaced by ``changes``."""
     updated = copy.deepcopy(record)
     updated["properties"]["reported"].update(changes)
+    return updated
+
+
+def with_capabilities(record: dict, capabilities: dict) -> dict:
+    """Return a deep copy of ``record`` carrying ``capabilities`` as its capabilities list."""
+    updated = copy.deepcopy(record)
+    updated["applianceData"]["capabilities"] = copy.deepcopy(capabilities)
     return updated
 
 

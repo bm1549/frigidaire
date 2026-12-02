@@ -27,6 +27,7 @@ IDENTITY_DOMAIN = "us1-id.gigya.com"
 USERS_CURRENT_URL = f"{REGIONAL_URL}/one-account-user/api/v1/users/current?countryDetails=true"
 APPLIANCES_URL = f"{REGIONAL_URL}/appliance/api/v2/appliances?includeMetadata=true"
 COMMAND_URL = f"{REGIONAL_URL}/appliance/api/v2/appliances/{{}}/command"
+CAPABILITIES_URL = f"{REGIONAL_URL}/appliance/api/v2/appliances/{{}}/capabilities"
 
 # A throwaway base64 secret so accounts.getJWT signature generation succeeds in tests.
 FAKE_SESSION_SECRET = base64.b64encode(b"\x00" * 16).decode()

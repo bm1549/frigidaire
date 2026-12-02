@@ -7,7 +7,17 @@ import asyncio
 import pytest
 
 from frigidaire import Appliance, AsyncFrigidaire, Backend, FrigidaireException
-from frigidaire.testing import DEHUMIDIFIER, LEGACY_AC, TELICA_AC, FakeAsyncFrigidaire, FakeBackend, with_reported
+from frigidaire.testing import (
+    DEHUMIDIFIER,
+    LEGACY_AC,
+    TELICA_AC,
+    TELICA_CAPABILITIES,
+    FakeAsyncFrigidaire,
+    FakeBackend,
+    FakeFrigidaire,
+    with_capabilities,
+    with_reported,
+)
 
 
 def test_fake_backend_implements_the_protocol() -> None:
@@ -97,16 +107,20 @@ def test_with_reported_returns_a_modified_copy() -> None:
     assert LEGACY_AC["properties"]["reported"]["mode"] != "OFF"
 
 
-def test_fake_serves_canned_capabilities() -> None:
-    from frigidaire.testing import TELICA_CAPABILITIES
+def test_with_capabilities_returns_a_copy_carrying_them() -> None:
+    record = with_capabilities(TELICA_AC, TELICA_CAPABILITIES)
+    assert Appliance(record).capability_values("fanSpeedSetting") == {"AUTO", "QUIET", "LOW", "MIDDLE", "HIGH"}
+    assert Appliance(TELICA_AC).capabilities is None
+    record["applianceData"]["capabilities"]["mode"].clear()
+    assert TELICA_CAPABILITIES["mode"]["values"]
 
-    fake = FakeFrigidaire([TELICA_AC])
-    appliance = fake.get_appliances()[0]
-    assert fake.get_capabilities(appliance) == {}
 
-    fake.capabilities[TELICA_AC["applianceId"]] = TELICA_CAPABILITIES
-    capabilities = fake.get_capabilities(appliance)
-    assert "SMART" in capabilities["mode"]["values"]
-    assert "ECO" not in capabilities["mode"]["values"]
-    capabilities["mode"].clear()  # a copy: the canned answer is untouched
-    assert fake.get_capabilities(appliance) == TELICA_CAPABILITIES
+async def test_fakes_serve_the_capabilities_a_record_carries() -> None:
+    record = with_capabilities(TELICA_AC, TELICA_CAPABILITIES)
+
+    (from_async,) = await FakeAsyncFrigidaire([record]).get_appliances()
+    (from_sync,) = FakeFrigidaire([record]).get_appliances()
+    (without,) = FakeFrigidaire([TELICA_AC]).get_appliances()
+
+    assert from_async.capabilities == from_sync.capabilities == TELICA_CAPABILITIES
+    assert without.capabilities is None

@@ -7,9 +7,10 @@ import json
 import responses
 
 from frigidaire import PasswordBackend
-from tests.contract import IDS, RECORDS, Case, CaseFactory
+from tests.contract import CAPABILITIES, IDS, RECORDS, Case, CaseFactory
 from tests.password.helpers import (
     APPLIANCES_URL,
+    CAPABILITIES_URL,
     COMMAND_URL,
     NO_RATE_LIMIT,
     REGIONAL_URL,
@@ -26,6 +27,7 @@ def _password() -> Case:
     responses.add(responses.GET, APPLIANCES_URL, json=RECORDS, status=200)
     for appliance_id in IDS:
         responses.add(responses.PUT, COMMAND_URL.format(appliance_id), json={}, status=200)
+        responses.add(responses.GET, CAPABILITIES_URL.format(appliance_id), json=CAPABILITIES, status=200)
     backend = PasswordBackend(
         "user@example.com",
         "secret",

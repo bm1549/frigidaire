@@ -23,7 +23,14 @@ from frigidaire import (
     SessionCapError,
 )
 from frigidaire.testing import DEHUMIDIFIER, LEGACY_AC
-from tests.password.helpers import APPLIANCES_URL, IDENTITY_DOMAIN, NO_RATE_LIMIT, REGIONAL_URL, USERS_CURRENT_URL
+from tests.password.helpers import (
+    APPLIANCES_URL,
+    CAPABILITIES_URL,
+    IDENTITY_DOMAIN,
+    NO_RATE_LIMIT,
+    REGIONAL_URL,
+    USERS_CURRENT_URL,
+)
 from tests.password.test_authenticate import _stub_full_auth
 
 pytestmark = pytest.mark.usefixtures("http_mock")
@@ -104,11 +111,13 @@ async def test_rejected_password_raises_authentication_error_without_the_passwor
 async def test_methods_connect_first_when_needed() -> None:
     responses.add(responses.GET, USERS_CURRENT_URL, json={"id": "x"}, status=200)
     responses.add(responses.GET, APPLIANCES_URL, json=[LEGACY_AC], status=200)
+    capabilities_url = CAPABILITIES_URL.format("AC-LEGACY-1")
+    responses.add(responses.GET, capabilities_url, json={}, status=200)
 
     records = await _backend().fetch_records()
 
     assert [r["applianceId"] for r in records] == ["AC-LEGACY-1"]
-    assert [c.request.url for c in responses.calls] == [USERS_CURRENT_URL, APPLIANCES_URL]
+    assert [c.request.url for c in responses.calls] == [USERS_CURRENT_URL, APPLIANCES_URL, capabilities_url]
 
 
 async def test_blocking_calls_run_on_a_worker_thread(monkeypatch: pytest.MonkeyPatch) -> None:
