@@ -18,6 +18,7 @@ setuptools.setup(
     long_description_content_type="text/markdown",
     url="https://github.com/bm1549/frigidaire",
     packages=setuptools.find_packages(exclude=["tests", "tests.*"]),
+    package_data={"frigidaire": ["py.typed"]},
     install_requires=[
         "requests>=2.25.1",
         "electrolux-group-developer-sdk==0.7.0",

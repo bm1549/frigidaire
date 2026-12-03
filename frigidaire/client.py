@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .backends.base import Backend
+from .backends.base import Backend, Record
 from .exceptions import FrigidaireException
 from .model import (
     Appliance,
@@ -104,7 +104,7 @@ class AsyncFrigidaire:
         drops. Raises ``NotImplementedError`` when the backend has no live updates.
         """
 
-        def on_record(record: dict) -> None:
+        def on_record(record: Record) -> None:
             for appliance in parse_appliances([record]):
                 on_update(appliance)
 

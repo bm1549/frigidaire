@@ -6,8 +6,9 @@ import logging
 import math
 from collections.abc import Iterable, Mapping
 from enum import Enum
-from typing import Any
+from typing import TypeVar
 
+from .backends.base import JsonObject, JsonValue, Record
 from .exceptions import FrigidaireException
 
 _LOGGER = logging.getLogger(__name__)
@@ -17,7 +18,7 @@ class CaseInsensitiveEnum(str, Enum):
     """Older firmware reports ``RUNNING``; newer firmware reports ``running``. Both parse."""
 
     @classmethod
-    def _missing_(cls, value: object) -> Any:
+    def _missing_(cls, value: object) -> CaseInsensitiveEnum | None:
         if isinstance(value, str):
             upper = value.upper()
             for member in cls:
@@ -77,7 +78,7 @@ _DH_PROPERTY_KEYS = {"targetHumidity", "waterBucketLevel", "waterTankFull"}
 _WARNED_APPLIANCE_IDS: set[str] = set()
 
 
-def _warn_once(appliance_id: str, message: str, *args: Any) -> None:
+def _warn_once(appliance_id: str, message: str, *args: object) -> None:
     if appliance_id in _WARNED_APPLIANCE_IDS:
         return
     _WARNED_APPLIANCE_IDS.add(appliance_id)
@@ -343,7 +344,10 @@ _TRUE_WORDS = frozenset({"ON", "TRUE", "YES"})
 _FALSE_WORDS = frozenset({"OFF", "FALSE", "NO"})
 
 
-def _parse_enum(cls: type[Any], value: Any) -> Any:
+_E = TypeVar("_E", bound=Enum)
+
+
+def _parse_enum(cls: type[_E], value: object) -> _E | None:
     if value is None:
         return None
     try:
@@ -352,7 +356,7 @@ def _parse_enum(cls: type[Any], value: Any) -> Any:
         return None
 
 
-def _parse_on_off(value: Any) -> bool | None:
+def _parse_on_off(value: object) -> bool | None:
     """Reported on/off settings arrive as bools, ``"true"``/``"false"``, ``"ON"``/``"OFF"`` or ``"YES"``/``"NO"``."""
     if isinstance(value, bool):
         return value
@@ -365,25 +369,27 @@ def _parse_on_off(value: Any) -> bool | None:
     return None
 
 
-def _finite_float(value: Any) -> float | None:
+def _finite_float(value: object) -> float | None:
     """A finite number, or None. Integers stay integers so readings keep the precision they were reported with."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
+    if not isinstance(value, (float, str)):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except ValueError:
         return None
     return number if math.isfinite(number) else None
 
 
-def _non_negative_float(value: Any) -> float | None:
+def _non_negative_float(value: object) -> float | None:
     number = _finite_float(value)
     return None if number is None or number < 0 else number
 
 
-def _percent(value: Any) -> float | None:
+def _percent(value: object) -> float | None:
     number = _finite_float(value)
     return None if number is None or not 0 <= number <= 100 else number
 
@@ -397,14 +403,17 @@ class Appliance:
     "off" from "not supported on this model".
     """
 
-    def __init__(self, record: dict) -> None:
-        self.raw: dict = record
+    def __init__(self, record: Record) -> None:
+        """Raises ``KeyError`` or ``TypeError`` for a malformed record, which arrived as JSON and so
+        may not match ``Record`` (``parse_appliances`` skips it)."""
+        self.raw: Record = record
         self.appliance_id: str = record["applianceId"]
-        data = record.get("applianceData") or {}
+        data = record["applianceData"]
         self.appliance_type: str = data["modelName"]
         self.nickname: str = data["applianceName"]
-        reported = (record.get("properties") or {}).get("reported")
-        self.reported: dict = reported if isinstance(reported, dict) else {}
+        properties = record.get("properties")
+        reported = properties.get("reported") if isinstance(properties, dict) else None
+        self.reported: JsonObject = reported if isinstance(reported, dict) else {}
         # connectionState is a sibling of "properties", so it is not in `reported`.
         raw_connection = record.get("connectionState")
         self.connection_state: ConnectionState | None = _parse_enum(ConnectionState, raw_connection)
@@ -455,11 +464,11 @@ class Appliance:
 
     # --- raw access ---
 
-    def get(self, key: str) -> Any:
+    def get(self, key: str) -> JsonValue:
         """Return a reported property by key (a ``Detail`` or a plain string), or None."""
         return self.reported.get(key)
 
-    def _enum(self, cls: type[Any], key: Detail) -> Any:
+    def _enum(self, cls: type[_E], key: Detail) -> _E | None:
         return _parse_enum(cls, self.reported.get(key))
 
     def _on_off(self, key: Detail) -> bool | None:
@@ -468,7 +477,7 @@ class Appliance:
     # --- capabilities ---
 
     @property
-    def capabilities(self) -> dict | None:
+    def capabilities(self) -> JsonObject | None:
         """What the appliance lists as settable, as the cloud sends it: for each setting (a wire
         key such as ``fanSpeedSetting``) its access, type, and allowed values or range.
 
@@ -478,7 +487,7 @@ class Appliance:
         complete: a Telica takes ``displayLight`` without listing it. The reported state stays
         the source of truth for what a model has.
         """
-        capabilities = (self.raw.get("applianceData") or {}).get("capabilities")
+        capabilities = self.raw["applianceData"].get("capabilities")
         return capabilities if isinstance(capabilities, dict) else None
 
     def capability_values(self, setting: str) -> frozenset[str] | None:
@@ -723,7 +732,7 @@ class Appliance:
         return str(network["linkQualityIndicator"]).upper()
 
 
-def parse_appliances(records: Iterable[dict]) -> list[Appliance]:
+def parse_appliances(records: Iterable[Record]) -> list[Appliance]:
     """Parse appliance-list records into snapshots, in order.
 
     Appliances of a type this library cannot place are skipped, as are malformed records, with a

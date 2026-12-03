@@ -17,10 +17,7 @@ combine-as-imports = true
 
 [tool.mypy]
 python_version = "3.10"
-warn_unused_ignores = true
-warn_redundant_casts = true
-no_implicit_optional = true
-check_untyped_defs = true
+strict = true
 files = ["frigidaire"]
 
 [[tool.mypy.overrides]]

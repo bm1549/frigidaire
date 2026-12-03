@@ -8,9 +8,10 @@ import hashlib
 import hmac
 import urllib.parse
 from collections import OrderedDict
+from collections.abc import Mapping
 
 
-def _build_encoded_query(params: dict) -> str:
+def _build_encoded_query(params: Mapping[str, object]) -> str:
     if not params:
         return ""
     return "&".join(f"{key}={urllib.parse.quote_plus(str(value))}" for key, value in params.items() if value)
@@ -26,7 +27,7 @@ def _encode_signature(base_signature: str, secret: str) -> str:
     return base64.urlsafe_b64encode(signing_key.digest()).decode("utf-8")
 
 
-def get_signature(secret: str, http_method: str, url: str, params: dict) -> str | None:
+def get_signature(secret: str, http_method: str, url: str, params: Mapping[str, object]) -> str | None:
     if not all([params, url, http_method, secret]):
         return None
 

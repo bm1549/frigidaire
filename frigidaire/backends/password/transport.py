@@ -14,8 +14,8 @@ import logging
 import random
 import threading
 import time
-from collections.abc import Callable
-from typing import Any, NoReturn, TypeVar, cast
+from collections.abc import Callable, Mapping
+from typing import NoReturn, TypeVar
 from urllib.parse import urlencode
 
 import requests
@@ -23,11 +23,28 @@ import urllib3
 from requests import Response
 
 from ...exceptions import AuthenticationError, FrigidaireException, LoginError, SessionCapError
+from ..base import CommandValue, JsonObject, JsonValue, Record, is_record
 from .rate_limit import RateLimiter, wrap_session_request
 from .session_store import SessionStore
 from .signature_generator import get_signature
 
 T = TypeVar("T")
+
+
+def _object(value: JsonValue, what: str) -> JsonObject:
+    """``value`` if it is a JSON object; raises otherwise. Never puts the body in the message."""
+    if not isinstance(value, dict):
+        raise FrigidaireException(f"Unexpected {what} response: expected an object, got {type(value).__name__}")
+    return value
+
+
+def _string(response: JsonObject, key: str, what: str) -> str:
+    """A string field of a response; raises when it is missing or not a string."""
+    value = response.get(key)
+    if not isinstance(value, str):
+        raise FrigidaireException(f"Unexpected {what} response: no {key}")
+    return value
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -234,23 +251,31 @@ class PasswordTransport:
                 _LOGGER.debug("Session key is invalid, re-authenticating")
                 self.session_key = None
 
-        data = {"grantType": "client_credentials", "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET, "scope": ""}
+        data: dict[str, str] = {
+            "grantType": "client_credentials",
+            "clientId": CLIENT_ID,
+            "clientSecret": CLIENT_SECRET,
+            "scope": "",
+        }
         session_key_response = self._post_dict(
             GLOBAL_API_URL,
             "/one-account-authorization/api/v1/token",
             self.get_headers_frigidaire("POST", include_bearer_token=False),
             data,
         )
-        self.session_key = session_key_response["accessToken"]
+        self.session_key = _string(session_key_response, "accessToken", "token")
 
         identity_providers_response = self._get_list_of_dicts(
             GLOBAL_API_URL,
             f"/one-account-user/api/v1/identity-providers?brand=frigidaire&countryCode={self.country_code}",
             self.get_headers_frigidaire("GET", include_bearer_token=True),
         )
-        identity_domain = identity_providers_response[0]["domain"]
-        identity_api_key = identity_providers_response[0]["apiKey"]
-        self.regional_base_url = identity_providers_response[0]["httpRegionalBaseUrl"]
+        if not identity_providers_response:
+            raise FrigidaireException("Unexpected identity-providers response: empty")
+        identity_provider = identity_providers_response[0]
+        identity_domain = _string(identity_provider, "domain", "identity-providers")
+        identity_api_key = _string(identity_provider, "apiKey", "identity-providers")
+        self.regional_base_url = _string(identity_provider, "httpRegionalBaseUrl", "identity-providers")
 
         data = {
             "apiKey": identity_api_key,
@@ -268,8 +293,8 @@ class PasswordTransport:
             form_encoding=True,
         )
 
-        auth_gmid = get_ids_response["gmid"]
-        auth_ucid = get_ids_response["ucid"]
+        auth_gmid = _string(get_ids_response, "gmid", "getIDs")
+        auth_ucid = _string(get_ids_response, "ucid", "getIDs")
 
         data = {
             "apiKey": identity_api_key,
@@ -293,9 +318,9 @@ class PasswordTransport:
 
         session_info = login_response.get("sessionInfo")
         if (
-            session_info is None
-            or session_info.get("sessionToken") is None
-            or session_info.get("sessionSecret") is None
+            not isinstance(session_info, dict)
+            or not isinstance(session_info.get("sessionToken"), str)
+            or not isinstance(session_info.get("sessionSecret"), str)
         ):
             # The identity provider answers 200 with an errorCode and no sessionInfo. Only the
             # codes that mean the credentials themselves are rejected are AuthenticationError;
@@ -305,8 +330,8 @@ class PasswordTransport:
             error_class = AuthenticationError if error_code in _CREDENTIAL_ERROR_CODES else LoginError
             raise error_class(f"Failed to authenticate, sessionInfo was not in response (errorCode={error_code})")
 
-        auth_session_token = session_info["sessionToken"]
-        auth_session_secret = session_info["sessionSecret"]
+        auth_session_token = _string(session_info, "sessionToken", "login")
+        auth_session_secret = _string(session_info, "sessionSecret", "login")
 
         data = {
             "apiKey": identity_api_key,
@@ -333,7 +358,7 @@ class PasswordTransport:
             form_encoding=True,
         )
 
-        auth_jwt = jwt_response["id_token"]
+        auth_jwt = _string(jwt_response, "id_token", "getJWT")
 
         data = {
             "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
@@ -349,7 +374,7 @@ class PasswordTransport:
         )
 
         access_token = frigidaire_auth_response.get("accessToken")
-        if access_token is None:
+        if not isinstance(access_token, str):
             raise FrigidaireException("Failed to authenticate, accessToken was not in response")
 
         _LOGGER.debug("Authentication successful, storing new session key")
@@ -408,14 +433,25 @@ class PasswordTransport:
 
     # --- appliances ---
 
-    def _fetch_raw_appliances(self) -> list[dict]:
-        return self._get_list_of_dicts(
+    def _fetch_raw_appliances(self) -> list[Record]:
+        response = self.get_request(
             self.regional_base_url,
             "/appliance/api/v2/appliances?includeMetadata=true",
             self.get_headers_frigidaire("GET", include_bearer_token=True),
         )
+        if not isinstance(response, list):
+            raise FrigidaireException(f"Unexpected appliances response: expected a list, got {type(response).__name__}")
+        records = []
+        for item in response:
+            if is_record(item):
+                records.append(item)
+            else:
+                # The id only: the record is a response body, and those stay out of logs.
+                appliance_id = item.get("applianceId") if isinstance(item, dict) else None
+                _LOGGER.warning("Skipping malformed appliance record (applianceId=%r)", appliance_id)
+        return records
 
-    def get_appliances_raw(self) -> list[dict]:
+    def get_appliances_raw(self) -> list[Record]:
         """
         Fetch every appliance record on the account, with its current reported state, in one
         request. Will authenticate if the request fails. The first fetch that sees an appliance
@@ -425,7 +461,7 @@ class PasswordTransport:
         _LOGGER.debug("Listing appliances")
         return self._attach_capabilities(self._with_reauth(self._fetch_raw_appliances))
 
-    def _fetch_raw_capabilities(self, appliance_id: str) -> dict | None:
+    def _fetch_raw_capabilities(self, appliance_id: str) -> JsonObject | None:
         """One appliance's capabilities list, in one request, or ``None`` when it has none."""
         result = self.get_request(
             self.regional_base_url,
@@ -436,7 +472,7 @@ class PasswordTransport:
             raise FrigidaireException(f"Unexpected capabilities response: {type(result).__name__}")
         return result
 
-    def _attach_capabilities(self, records: list[dict]) -> list[dict]:
+    def _attach_capabilities(self, records: list[Record]) -> list[Record]:
         """Put each appliance's capabilities list in ``applianceData["capabilities"]``.
 
         The list does not change, so it is read once per appliance and kept for the life of this
@@ -448,7 +484,7 @@ class PasswordTransport:
         session counts towards the account's cap (cas_3403). A record that already carries
         capabilities is left as it is.
         """
-        cache: dict[str, dict | None] = self.__dict__.setdefault("_capabilities", {})
+        cache: dict[str, JsonObject | None] = self.__dict__.setdefault("_capabilities", {})
         for record in records:
             data = record.get("applianceData") if isinstance(record, dict) else None
             appliance_id = record.get("applianceId") if isinstance(record, dict) else None
@@ -473,7 +509,7 @@ class PasswordTransport:
                 data["capabilities"] = copy.deepcopy(capabilities)
         return records
 
-    def send_command(self, appliance_id: str, key: str, value: Any) -> None:
+    def send_command(self, appliance_id: str, key: str, value: CommandValue) -> None:
         """
         Sends one property to an appliance in one request. Will authenticate if the request fails.
         :param appliance_id: The appliance to send the property to
@@ -481,7 +517,7 @@ class PasswordTransport:
         :param value: The property value
         """
         path = f"/appliance/api/v2/appliances/{appliance_id}/command"
-        data = {key: value}
+        data: dict[str, CommandValue] = {key: value}
 
         def send() -> None:
             # Built on every attempt, so a retry after re-authentication carries the new session.
@@ -497,15 +533,23 @@ class PasswordTransport:
     # --- HTTP ---
 
     def _post_dict(
-        self, url: str | None, path: str, headers: dict[str, str], data: dict, form_encoding: bool = False
-    ) -> dict:
-        return cast(dict, self.post_request(url, path, headers, data, form_encoding))
+        self,
+        url: str | None,
+        path: str,
+        headers: dict[str, str],
+        data: Mapping[str, JsonValue],
+        form_encoding: bool = False,
+    ) -> JsonObject:
+        return _object(self.post_request(url, path, headers, data, form_encoding), path)
 
-    def _get_list_of_dicts(self, url: str | None, path: str, headers: dict[str, str]) -> list[dict]:
-        return cast("list[dict]", self.get_request(url, path, headers))
+    def _get_list_of_dicts(self, url: str | None, path: str, headers: dict[str, str]) -> list[JsonObject]:
+        response = self.get_request(url, path, headers)
+        if not isinstance(response, list):
+            raise FrigidaireException(f"Unexpected {path} response: expected a list, got {type(response).__name__}")
+        return [_object(item, path) for item in response]
 
     @staticmethod
-    def parse_response(response: Response) -> dict:
+    def parse_response(response: Response) -> JsonValue:
         """
         Parses a response from the Frigidaire API
         :param response: The raw response from the requests lib
@@ -528,6 +572,7 @@ class PasswordTransport:
                 error_code=error_code,
             )
 
+        response_dict: JsonValue
         try:
             if response.headers.get("Content-Encoding") == "gzip":
                 # Hack: Often, the server indicates "Content-Encoding: gzip" but does not send gzipped data
@@ -570,7 +615,7 @@ class PasswordTransport:
             error_code=getattr(e, "error_code", None),
         ) from e
 
-    def get_request(self, url: str | None, path: str, headers: dict[str, str]) -> dict | list:
+    def get_request(self, url: str | None, path: str, headers: dict[str, str]) -> JsonValue:
         """
         Makes a get request to the Frigidaire API and parses the result
         :param url: Base URL for the request (no slashes)
@@ -585,8 +630,13 @@ class PasswordTransport:
             self.handle_request_exception(e, "GET", f"{url}{path}", headers, "")
 
     def post_request(
-        self, url: str | None, path: str, headers: dict[str, str], data: dict, form_encoding: bool = False
-    ) -> dict | list:
+        self,
+        url: str | None,
+        path: str,
+        headers: dict[str, str],
+        data: Mapping[str, JsonValue],
+        form_encoding: bool = False,
+    ) -> JsonValue:
         """
         Makes a post request to the Frigidaire API and parses the result
         :param url: Base URL for the request (no slashes)
@@ -603,7 +653,9 @@ class PasswordTransport:
         except Exception as e:
             self.handle_request_exception(e, "POST", f"{url}{path}", headers, json.dumps(data))
 
-    def put_request(self, url: str | None, path: str, headers: dict[str, str], data: dict) -> dict | list:
+    def put_request(
+        self, url: str | None, path: str, headers: dict[str, str], data: Mapping[str, JsonValue]
+    ) -> JsonValue:
         """
         Makes a put request to the Frigidaire API and parses the result
         :param url: Base URL for the request (no slashes)
