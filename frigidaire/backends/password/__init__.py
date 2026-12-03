@@ -10,10 +10,11 @@ anything else.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+import functools
+from typing import TYPE_CHECKING
 
 from ...exceptions import FrigidaireException
-from ..base import ConnectionCallback, RecordCallback
+from ..base import CommandValue, ConnectionCallback, Record, RecordCallback
 from .session_store import JsonFileSessionStore, SessionStore
 from .transport import PasswordTransport
 
@@ -56,21 +57,25 @@ class PasswordBackend:
     ) -> None:
         self.username = username
         self._password = password
-        self._options: dict[str, Any] = {
-            "session_key": session_key,
-            "regional_base_url": regional_base_url,
-            "session_store": session_store,
-            "timeout": timeout,
-            "country_code": country_code,
-            "rate_limit_min_interval": rate_limit_min_interval,
-            "rate_limit_jitter": rate_limit_jitter,
-            "rate_limit_methods": rate_limit_methods,
-            "rate_limit_scope_key": rate_limit_scope_key,
-            "max_retries_on_429": max_retries_on_429,
-            "max_retry_after": max_retry_after,
-            "session_max_retries": session_max_retries,
-            "session_retry_backoff": session_retry_backoff,
-        }
+        # The transport logs in when constructed, so it is built on a worker thread in connect().
+        self._new_transport = functools.partial(
+            PasswordTransport,
+            username,
+            password,
+            session_key=session_key,
+            regional_base_url=regional_base_url,
+            session_store=session_store,
+            timeout=timeout,
+            country_code=country_code,
+            rate_limit_min_interval=rate_limit_min_interval,
+            rate_limit_jitter=rate_limit_jitter,
+            rate_limit_methods=rate_limit_methods,
+            rate_limit_scope_key=rate_limit_scope_key,
+            max_retries_on_429=max_retries_on_429,
+            max_retry_after=max_retry_after,
+            session_max_retries=session_max_retries,
+            session_retry_backoff=session_retry_backoff,
+        )
         self._transport: PasswordTransport | None = None
         self._connect_lock = asyncio.Lock()
 
@@ -85,9 +90,7 @@ class PasswordBackend:
     async def connect(self) -> None:
         async with self._connect_lock:
             if self._transport is None:
-                self._transport = await asyncio.to_thread(
-                    PasswordTransport, self.username, self._password, **self._options
-                )
+                self._transport = await asyncio.to_thread(self._new_transport)
             else:
                 await asyncio.to_thread(self._transport.authenticate)
 
@@ -100,18 +103,18 @@ class PasswordBackend:
     async def account_email(self) -> str:
         return self.username
 
-    async def fetch_records(self) -> list[dict[str, Any]]:
+    async def fetch_records(self) -> list[Record]:
         transport = await self._connected()
         return await asyncio.to_thread(transport.get_appliances_raw)
 
-    async def fetch_record(self, appliance_id: str) -> dict[str, Any]:
+    async def fetch_record(self, appliance_id: str) -> Record:
         # The API has no single-appliance read; the full list is one request either way.
         for record in await self.fetch_records():
-            if isinstance(record, dict) and record.get("applianceId") == appliance_id:
+            if record["applianceId"] == appliance_id:
                 return record
         raise FrigidaireException(f"Appliance {appliance_id} is not on the account")
 
-    async def send(self, appliance_id: str, key: str, value: Any) -> None:
+    async def send(self, appliance_id: str, key: str, value: CommandValue) -> None:
         transport = await self._connected()
         await asyncio.to_thread(transport.send_command, appliance_id, key, value)
 

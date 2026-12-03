@@ -19,7 +19,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import aiohttp
 import jwt
@@ -31,11 +31,13 @@ from electrolux_group_developer_sdk.auth.token_refresh_failed import TokenRefres
 from electrolux_group_developer_sdk.client import client_util
 from electrolux_group_developer_sdk.client.appliance_client import ApplianceClient, apply_sse_update
 from electrolux_group_developer_sdk.client.bad_credentials_exception import BadCredentialsException
+from electrolux_group_developer_sdk.client.dto.appliance import Appliance as SdkAppliance
+from electrolux_group_developer_sdk.client.dto.appliance_details import ApplianceDetails
 from electrolux_group_developer_sdk.client.dto.appliance_state import ApplianceState
 from electrolux_group_developer_sdk.config import TOKEN_REFRESH_URL
 
 from ...exceptions import AuthenticationError, CommandRejectedError, FrigidaireException, QuotaExceededError
-from ..base import ConnectionCallback, RecordCallback
+from ..base import CommandValue, ConnectionCallback, JsonObject, Record, RecordCallback
 from .records import build_record
 
 if TYPE_CHECKING:
@@ -151,9 +153,15 @@ class _TokenManager(TokenManager):
     needed), except 429 (``QuotaExceededError``) and server errors (``FrigidaireException``).
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        access_token: str,
+        refresh_token: str,
+        api_key: str,
+        on_token_update: Callable[[str, str, str], None] | None = None,
+    ) -> None:
         self._refresh_lock = asyncio.Lock()
-        super().__init__(*args, **kwargs)
+        super().__init__(access_token, refresh_token, api_key, on_token_update)
 
     async def get_auth_data(self) -> AuthData:
         async with self._refresh_lock:
@@ -310,12 +318,12 @@ class ApiKeyBackend:
         except Exception as exc:
             raise _map_error(exc, "load the tokens") from None
         self._client = ApplianceClient(self._token_manager, external_user_agent=user_agent)
-        self._appliances: dict[str, dict[str, Any]] = {}  # list items, by id, in list order
-        self._info: dict[str, dict[str, Any]] = {}  # info calls, by id, cached for good
+        self._appliances: dict[str, SdkAppliance] = {}  # list items, by id, in list order
+        self._info: dict[str, ApplianceDetails] = {}  # info calls, by id, cached for good
         self._states: dict[str, ApplianceState] = {}  # the raw SDK state, by id
         self._on_record: RecordCallback | None = None
         self._on_stream_data: Callable[[], None] | None = None
-        self._listeners: dict[str, Callable[[dict[str, Any]], None]] = {}
+        self._listeners: dict[str, Callable[[JsonObject], None]] = {}
 
     def __repr__(self) -> str:
         return "ApiKeyBackend()"
@@ -350,7 +358,7 @@ class ApiKeyBackend:
         email_address = await _call("read the account email", self._client.get_user_email())
         return email_address.email
 
-    async def fetch_records(self) -> list[dict[str, Any]]:
+    async def fetch_records(self) -> list[Record]:
         """Every appliance on the account, skipping one whose state cannot be read this time.
 
         Raises when the account has appliances but none of their states could be read, so a
@@ -378,7 +386,7 @@ class ApiKeyBackend:
             )
         return records
 
-    async def fetch_record(self, appliance_id: str) -> dict[str, Any]:
+    async def fetch_record(self, appliance_id: str) -> Record:
         if appliance_id not in self._appliances:
             await self._list()
             if appliance_id not in self._appliances:
@@ -387,10 +395,9 @@ class ApiKeyBackend:
         await self._fetch_state(appliance_id)
         return self._record(appliance_id)
 
-    async def send(self, appliance_id: str, key: str, value: Any) -> None:
-        if isinstance(value, Enum):
-            value = value.value
-        await _call(f"send {key} to {appliance_id}", self._client.send_command(appliance_id, {key: value}))
+    async def send(self, appliance_id: str, key: str, value: CommandValue) -> None:
+        wire_value = value.value if isinstance(value, Enum) else value
+        await _call(f"send {key} to {appliance_id}", self._client.send_command(appliance_id, {key: wire_value}))
 
     async def listen(
         self,
@@ -470,7 +477,7 @@ class ApiKeyBackend:
             )
         )
         try:
-            waiters: set[asyncio.Future[Any]] = {stream, auth_failure}
+            waiters: set[asyncio.Future[None] | asyncio.Future[AuthenticationError]] = {stream, auth_failure}
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             if auth_failure.done():
                 raise auth_failure.result()
@@ -495,7 +502,7 @@ class ApiKeyBackend:
     async def _list(self) -> list[str]:
         """Refresh the appliance list; returns the ids in list order."""
         appliances = await _call("list the appliances", self._client.get_appliances())
-        self._appliances = {a.applianceId: a.model_dump(mode="json") for a in appliances}
+        self._appliances = {a.applianceId: a for a in appliances}
         for appliance_id in set(self._states) - set(self._appliances):
             del self._states[appliance_id]
             self._remove_listener(appliance_id)
@@ -514,21 +521,32 @@ class ApiKeyBackend:
         except FrigidaireException as exc:
             _LOGGER.warning("Could not read the info of appliance %s; will retry (%s)", appliance_id, exc)
             return
-        self._info[appliance_id] = details.model_dump(mode="json")
+        self._info[appliance_id] = details
 
     async def _fetch_state(self, appliance_id: str) -> None:
         state = await _call(f"read the state of {appliance_id}", self._client.get_appliance_state(appliance_id))
         self._states[appliance_id] = state
         self._add_listener(appliance_id)
 
-    def _record(self, appliance_id: str) -> dict[str, Any]:
+    def _record(self, appliance_id: str) -> Record:
+        appliance = self._appliances[appliance_id]
+        details = self._info.get(appliance_id)
+        state = self._states[appliance_id]
+        # model_dump(mode="json") turns the SDK's free-form fields (and the creation datetime)
+        # into the JSON the record carries.
+        info = details.model_dump(mode="json") if details is not None else None
         return build_record(
-            self._appliances[appliance_id],
-            self._info.get(appliance_id),
-            self._states[appliance_id].model_dump(mode="json"),
+            appliance_id=appliance.applianceId,
+            appliance_type=appliance.applianceType,
+            appliance_name=appliance.applianceName,
+            created=appliance.model_dump(mode="json")["created"],
+            info=info,
+            connection_state=state.connectionState,
+            status=state.status,
+            properties=state.model_dump(mode="json")["properties"],
         )
 
-    def _apply_event(self, appliance_id: str, event: dict[str, Any]) -> None:
+    def _apply_event(self, appliance_id: str, event: JsonObject) -> None:
         state = self._states.get(appliance_id)
         if state is None or appliance_id not in self._appliances:
             return
@@ -541,7 +559,7 @@ class ApiKeyBackend:
         if self._on_record is None or appliance_id in self._listeners:
             return
 
-        def on_event(event: dict[str, Any]) -> None:
+        def on_event(event: JsonObject) -> None:
             if self._on_stream_data is not None:
                 self._on_stream_data()  # the first event confirms the connection
             self._apply_event(appliance_id, event)

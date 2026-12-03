@@ -18,7 +18,7 @@ Public exports only. Two clients share one appliance model and the same command 
 from __future__ import annotations
 
 from .backends.api_key import ApiKeyBackend
-from .backends.base import Backend
+from .backends.base import ApplianceData, Backend, CommandValue, JsonObject, JsonValue, Properties, Record
 from .client import AsyncFrigidaire
 from .exceptions import (
     AuthenticationError,
@@ -82,12 +82,14 @@ __all__ = [
     "Alert",
     "ApiKeyBackend",
     "Appliance",
+    "ApplianceData",
     "ApplianceState",
     "AsyncFrigidaire",
     "AuthenticationError",
     "Backend",
     "CaseInsensitiveEnum",
     "CommandRejectedError",
+    "CommandValue",
     "Component",
     "ConnectionState",
     "Destination",
@@ -96,10 +98,14 @@ __all__ = [
     "FanSpeed",
     "FilterState",
     "FrigidaireException",
+    "JsonObject",
+    "JsonValue",
     "LoginError",
     "Mode",
     "Power",
+    "Properties",
     "QuotaExceededError",
+    "Record",
     "SessionCapError",
     "Setting",
     "SleepMode",
