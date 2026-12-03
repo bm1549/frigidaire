@@ -24,7 +24,7 @@ import copy
 from typing import Any
 
 
-def build_record(appliance: dict[str, Any], info: dict[str, Any] | None, state: dict[str, Any]) -> dict:
+def build_record(appliance: dict[str, Any], info: dict[str, Any] | None, state: dict[str, Any]) -> dict[str, Any]:
     """One appliance's internal record, as a fresh copy.
 
     :param appliance: The appliance's item from the list call (``applianceId``, ``applianceName``,

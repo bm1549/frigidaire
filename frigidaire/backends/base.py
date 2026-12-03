@@ -47,7 +47,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 
-RecordCallback = Callable[[dict], None]
+RecordCallback = Callable[[dict[str, Any]], None]
 """Receives one appliance's full, updated record."""
 
 ConnectionCallback = Callable[[], None]
@@ -70,10 +70,10 @@ class Backend(Protocol):
     async def account_email(self) -> str:
         """The email address of the signed-in account."""
 
-    async def fetch_records(self) -> list[dict]:
+    async def fetch_records(self) -> list[dict[str, Any]]:
         """Every appliance on the account, as internal records."""
 
-    async def fetch_record(self, appliance_id: str) -> dict:
+    async def fetch_record(self, appliance_id: str) -> dict[str, Any]:
         """One appliance's current internal record. Raises ``FrigidaireException`` for an unknown id."""
 
     async def send(self, appliance_id: str, key: str, value: Any) -> None:

@@ -6,7 +6,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import requests
@@ -64,7 +64,7 @@ def wrap_session_request(
 
     methods = rl_methods if rl_methods is not None else RL_DEFAULT_METHODS
 
-    def _wrapped(method: str, url: str, **kwargs):
+    def _wrapped(method: str, url: str, **kwargs: Any) -> requests.Response:
         m = (method or "").upper()
         if m in methods:
             limiter.wait()

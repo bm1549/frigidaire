@@ -30,6 +30,7 @@ The public API stays compatible through 1.x: `Frigidaire(username, password, ...
 
 ## Rules
 
+- The package ships `py.typed` and `mypy frigidaire` runs strict (`pyproject.toml`): annotate everything, and give generics their type arguments (a JSON object is `dict[str, Any]`).
 - Accessors return `None` when a model does not report a value. Never raise on an unknown wire value; add it to the enum and a test.
 - New reported key: add to `Detail`, add an accessor, cover it with a sample from a real payload (issues #25, #43; HA issues #49, #87, #121).
 - Never log in again in response to `SessionCapError`. Never log auth response bodies, tokens or API keys; the API key backend also keeps SDK response bodies and exception text out of logs.

@@ -27,7 +27,7 @@ from .exceptions import FrigidaireException
 # LEGACY_AC uses the uppercase spelling older window units report; TELICA_AC is trimmed
 # from a real GHPH142AA1 response and uses the lowercase spelling of newer firmware.
 
-LEGACY_AC: dict = {
+LEGACY_AC: dict[str, Any] = {
     "applianceId": "AC-LEGACY-1",
     "applianceData": {"modelName": "AC", "applianceName": "Bedroom AC"},
     "properties": {
@@ -52,7 +52,7 @@ LEGACY_AC: dict = {
     "connectionState": "Connected",
 }
 
-TELICA_AC: dict = {
+TELICA_AC: dict[str, Any] = {
     "applianceId": "AC-TELICA-1",
     "applianceData": {"modelName": "Telica", "applianceName": "Office AC"},
     "properties": {
@@ -82,7 +82,7 @@ TELICA_AC: dict = {
 # Cut down from what a Telica portable AC (GHPC142AA1, cool-only) listed, 2026-11: setting names
 # and allowed values only. It lists no ECO mode and no displayLight, although it takes plain
 # displayLight ON/OFF. Add it to a record with with_capabilities().
-TELICA_CAPABILITIES: dict = {
+TELICA_CAPABILITIES: dict[str, Any] = {
     "mode": {
         "access": "readwrite",
         "type": "string",
@@ -100,7 +100,7 @@ TELICA_CAPABILITIES: dict = {
     "filterState": {"access": "read", "type": "string", "values": {"GOOD": {}, "CLEAN": {}}},
 }
 
-DEHUMIDIFIER: dict = {
+DEHUMIDIFIER: dict[str, Any] = {
     "applianceId": "DH-1",
     "applianceData": {"modelName": "DH", "applianceName": "Basement Dehumidifier"},
     "properties": {
@@ -123,14 +123,14 @@ DEHUMIDIFIER: dict = {
 }
 
 
-def with_reported(record: dict, **changes: Any) -> dict:
+def with_reported(record: dict[str, Any], **changes: Any) -> dict[str, Any]:
     """Return a deep copy of ``record`` with ``properties.reported`` keys replaced by ``changes``."""
     updated = copy.deepcopy(record)
     updated["properties"]["reported"].update(changes)
     return updated
 
 
-def with_capabilities(record: dict, capabilities: dict) -> dict:
+def with_capabilities(record: dict[str, Any], capabilities: dict[str, Any]) -> dict[str, Any]:
     """Return a deep copy of ``record`` carrying ``capabilities`` as its capabilities list."""
     updated = copy.deepcopy(record)
     updated["applianceData"]["capabilities"] = copy.deepcopy(capabilities)
@@ -155,12 +155,12 @@ class FakeBackend:
 
     def __init__(
         self,
-        records: list[dict] | None = None,
+        records: list[dict[str, Any]] | None = None,
         *,
         email: str = "user@example.com",
         supports_live_updates: bool = False,
     ) -> None:
-        self.records: dict[str, dict] = {r["applianceId"]: copy.deepcopy(r) for r in records or []}
+        self.records: dict[str, dict[str, Any]] = {r["applianceId"]: copy.deepcopy(r) for r in records or []}
         self.email = email
         self.supports_live_updates = supports_live_updates
         self.commands: list[tuple[str, Any]] = []
@@ -190,13 +190,13 @@ class FakeBackend:
     async def account_email(self) -> str:
         return self.email
 
-    async def fetch_records(self) -> list[dict]:
+    async def fetch_records(self) -> list[dict[str, Any]]:
         self.fetch_count += 1
         if self.error is not None:
             raise self.error
         return [copy.deepcopy(record) for record in self.records.values()]
 
-    async def fetch_record(self, appliance_id: str) -> dict:
+    async def fetch_record(self, appliance_id: str) -> dict[str, Any]:
         self.record_fetch_count += 1
         if self.error is not None:
             raise self.error
@@ -233,7 +233,7 @@ class FakeBackend:
 
     # --- helpers for tests ---
 
-    async def push(self, record: dict, *, timeout: float = 5.0) -> None:
+    async def push(self, record: dict[str, Any], *, timeout: float = 5.0) -> None:
         """Deliver ``record`` to the active ``listen`` callback, as a live update would.
 
         The record also replaces the stored one, so later fetches agree with the stream. Waits up
@@ -269,7 +269,7 @@ class FakeBackend:
 
 
 def FakeAsyncFrigidaire(
-    records: list[dict] | None = None,
+    records: list[dict[str, Any]] | None = None,
     *,
     email: str = "user@example.com",
     supports_live_updates: bool = False,

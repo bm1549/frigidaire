@@ -100,11 +100,11 @@ class PasswordBackend:
     async def account_email(self) -> str:
         return self.username
 
-    async def fetch_records(self) -> list[dict]:
+    async def fetch_records(self) -> list[dict[str, Any]]:
         transport = await self._connected()
         return await asyncio.to_thread(transport.get_appliances_raw)
 
-    async def fetch_record(self, appliance_id: str) -> dict:
+    async def fetch_record(self, appliance_id: str) -> dict[str, Any]:
         # The API has no single-appliance read; the full list is one request either way.
         for record in await self.fetch_records():
             if isinstance(record, dict) and record.get("applianceId") == appliance_id:

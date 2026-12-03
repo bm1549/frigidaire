@@ -408,14 +408,14 @@ class PasswordTransport:
 
     # --- appliances ---
 
-    def _fetch_raw_appliances(self) -> list[dict]:
+    def _fetch_raw_appliances(self) -> list[dict[str, Any]]:
         return self._get_list_of_dicts(
             self.regional_base_url,
             "/appliance/api/v2/appliances?includeMetadata=true",
             self.get_headers_frigidaire("GET", include_bearer_token=True),
         )
 
-    def get_appliances_raw(self) -> list[dict]:
+    def get_appliances_raw(self) -> list[dict[str, Any]]:
         """
         Fetch every appliance record on the account, with its current reported state, in one
         request. Will authenticate if the request fails. The first fetch that sees an appliance
@@ -425,7 +425,7 @@ class PasswordTransport:
         _LOGGER.debug("Listing appliances")
         return self._attach_capabilities(self._with_reauth(self._fetch_raw_appliances))
 
-    def _fetch_raw_capabilities(self, appliance_id: str) -> dict | None:
+    def _fetch_raw_capabilities(self, appliance_id: str) -> dict[str, Any] | None:
         """One appliance's capabilities list, in one request, or ``None`` when it has none."""
         result = self.get_request(
             self.regional_base_url,
@@ -436,7 +436,7 @@ class PasswordTransport:
             raise FrigidaireException(f"Unexpected capabilities response: {type(result).__name__}")
         return result
 
-    def _attach_capabilities(self, records: list[dict]) -> list[dict]:
+    def _attach_capabilities(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Put each appliance's capabilities list in ``applianceData["capabilities"]``.
 
         The list does not change, so it is read once per appliance and kept for the life of this
@@ -448,7 +448,7 @@ class PasswordTransport:
         session counts towards the account's cap (cas_3403). A record that already carries
         capabilities is left as it is.
         """
-        cache: dict[str, dict | None] = self.__dict__.setdefault("_capabilities", {})
+        cache: dict[str, dict[str, Any] | None] = self.__dict__.setdefault("_capabilities", {})
         for record in records:
             data = record.get("applianceData") if isinstance(record, dict) else None
             appliance_id = record.get("applianceId") if isinstance(record, dict) else None
@@ -497,15 +497,15 @@ class PasswordTransport:
     # --- HTTP ---
 
     def _post_dict(
-        self, url: str | None, path: str, headers: dict[str, str], data: dict, form_encoding: bool = False
-    ) -> dict:
-        return cast(dict, self.post_request(url, path, headers, data, form_encoding))
+        self, url: str | None, path: str, headers: dict[str, str], data: dict[str, Any], form_encoding: bool = False
+    ) -> dict[str, Any]:
+        return cast("dict[str, Any]", self.post_request(url, path, headers, data, form_encoding))
 
-    def _get_list_of_dicts(self, url: str | None, path: str, headers: dict[str, str]) -> list[dict]:
-        return cast("list[dict]", self.get_request(url, path, headers))
+    def _get_list_of_dicts(self, url: str | None, path: str, headers: dict[str, str]) -> list[dict[str, Any]]:
+        return cast("list[dict[str, Any]]", self.get_request(url, path, headers))
 
     @staticmethod
-    def parse_response(response: Response) -> dict:
+    def parse_response(response: Response) -> dict[str, Any] | list[Any]:
         """
         Parses a response from the Frigidaire API
         :param response: The raw response from the requests lib
@@ -528,6 +528,7 @@ class PasswordTransport:
                 error_code=error_code,
             )
 
+        response_dict: dict[str, Any] | list[Any]
         try:
             if response.headers.get("Content-Encoding") == "gzip":
                 # Hack: Often, the server indicates "Content-Encoding: gzip" but does not send gzipped data
@@ -570,7 +571,7 @@ class PasswordTransport:
             error_code=getattr(e, "error_code", None),
         ) from e
 
-    def get_request(self, url: str | None, path: str, headers: dict[str, str]) -> dict | list:
+    def get_request(self, url: str | None, path: str, headers: dict[str, str]) -> dict[str, Any] | list[Any]:
         """
         Makes a get request to the Frigidaire API and parses the result
         :param url: Base URL for the request (no slashes)
@@ -585,8 +586,8 @@ class PasswordTransport:
             self.handle_request_exception(e, "GET", f"{url}{path}", headers, "")
 
     def post_request(
-        self, url: str | None, path: str, headers: dict[str, str], data: dict, form_encoding: bool = False
-    ) -> dict | list:
+        self, url: str | None, path: str, headers: dict[str, str], data: dict[str, Any], form_encoding: bool = False
+    ) -> dict[str, Any] | list[Any]:
         """
         Makes a post request to the Frigidaire API and parses the result
         :param url: Base URL for the request (no slashes)
@@ -603,7 +604,9 @@ class PasswordTransport:
         except Exception as e:
             self.handle_request_exception(e, "POST", f"{url}{path}", headers, json.dumps(data))
 
-    def put_request(self, url: str | None, path: str, headers: dict[str, str], data: dict) -> dict | list:
+    def put_request(
+        self, url: str | None, path: str, headers: dict[str, str], data: dict[str, Any]
+    ) -> dict[str, Any] | list[Any]:
         """
         Makes a put request to the Frigidaire API and parses the result
         :param url: Base URL for the request (no slashes)

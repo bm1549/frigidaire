@@ -10,6 +10,7 @@ those quirks behave the same on every backend.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from .backends.base import Backend
 from .exceptions import FrigidaireException
@@ -104,7 +105,7 @@ class AsyncFrigidaire:
         drops. Raises ``NotImplementedError`` when the backend has no live updates.
         """
 
-        def on_record(record: dict) -> None:
+        def on_record(record: dict[str, Any]) -> None:
             for appliance in parse_appliances([record]):
                 on_update(appliance)
 

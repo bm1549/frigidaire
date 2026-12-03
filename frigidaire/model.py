@@ -6,7 +6,7 @@ import logging
 import math
 from collections.abc import Iterable, Mapping
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
 from .exceptions import FrigidaireException
 
@@ -343,7 +343,10 @@ _TRUE_WORDS = frozenset({"ON", "TRUE", "YES"})
 _FALSE_WORDS = frozenset({"OFF", "FALSE", "NO"})
 
 
-def _parse_enum(cls: type[Any], value: Any) -> Any:
+_E = TypeVar("_E", bound=Enum)
+
+
+def _parse_enum(cls: type[_E], value: Any) -> _E | None:
     if value is None:
         return None
     try:
@@ -397,14 +400,14 @@ class Appliance:
     "off" from "not supported on this model".
     """
 
-    def __init__(self, record: dict) -> None:
-        self.raw: dict = record
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.raw: dict[str, Any] = record
         self.appliance_id: str = record["applianceId"]
         data = record.get("applianceData") or {}
         self.appliance_type: str = data["modelName"]
         self.nickname: str = data["applianceName"]
         reported = (record.get("properties") or {}).get("reported")
-        self.reported: dict = reported if isinstance(reported, dict) else {}
+        self.reported: dict[str, Any] = reported if isinstance(reported, dict) else {}
         # connectionState is a sibling of "properties", so it is not in `reported`.
         raw_connection = record.get("connectionState")
         self.connection_state: ConnectionState | None = _parse_enum(ConnectionState, raw_connection)
@@ -459,7 +462,7 @@ class Appliance:
         """Return a reported property by key (a ``Detail`` or a plain string), or None."""
         return self.reported.get(key)
 
-    def _enum(self, cls: type[Any], key: Detail) -> Any:
+    def _enum(self, cls: type[_E], key: Detail) -> _E | None:
         return _parse_enum(cls, self.reported.get(key))
 
     def _on_off(self, key: Detail) -> bool | None:
@@ -468,7 +471,7 @@ class Appliance:
     # --- capabilities ---
 
     @property
-    def capabilities(self) -> dict | None:
+    def capabilities(self) -> dict[str, Any] | None:
         """What the appliance lists as settable, as the cloud sends it: for each setting (a wire
         key such as ``fanSpeedSetting``) its access, type, and allowed values or range.
 
@@ -723,7 +726,7 @@ class Appliance:
         return str(network["linkQualityIndicator"]).upper()
 
 
-def parse_appliances(records: Iterable[dict]) -> list[Appliance]:
+def parse_appliances(records: Iterable[dict[str, Any]]) -> list[Appliance]:
     """Parse appliance-list records into snapshots, in order.
 
     Appliances of a type this library cannot place are skipped, as are malformed records, with a

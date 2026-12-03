@@ -29,7 +29,7 @@ class FakeFrigidaire(Frigidaire):
 
     def __init__(
         self,
-        records: list[dict],
+        records: list[dict[str, Any]],
         username: str = "user@example.com",
         password: str = "secret",
         *,
@@ -42,7 +42,7 @@ class FakeFrigidaire(Frigidaire):
         self.session_key: str | None = "fake-session-key"
         self.regional_base_url: str | None = "https://api.us.ocp.electrolux.one"
         self._session_store = session_store
-        self.records: dict[str, dict] = {r["applianceId"]: copy.deepcopy(r) for r in records}
+        self.records: dict[str, dict[str, Any]] = {r["applianceId"]: copy.deepcopy(r) for r in records}
         self.commands: list[tuple[str, Any]] = []
         self.error: Exception | None = None
         self.fetch_count = 0
@@ -51,13 +51,13 @@ class FakeFrigidaire(Frigidaire):
     def _with_reauth(self, fn: Callable[[], T]) -> T:
         return fn()
 
-    def _fetch_raw_appliances(self) -> list[dict]:
+    def _fetch_raw_appliances(self) -> list[dict[str, Any]]:
         self.fetch_count += 1  # counts attempts, so callers can assert on backoff
         if self.error is not None:
             raise self.error
         return [copy.deepcopy(record) for record in self.records.values()]
 
-    def _attach_capabilities(self, records: list[dict]) -> list[dict]:
+    def _attach_capabilities(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # No HTTP: a record serves capabilities only when it carries them (see with_capabilities).
         return records
 

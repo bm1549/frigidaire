@@ -350,7 +350,7 @@ class ApiKeyBackend:
         email_address = await _call("read the account email", self._client.get_user_email())
         return email_address.email
 
-    async def fetch_records(self) -> list[dict]:
+    async def fetch_records(self) -> list[dict[str, Any]]:
         """Every appliance on the account, skipping one whose state cannot be read this time.
 
         Raises when the account has appliances but none of their states could be read, so a
@@ -378,7 +378,7 @@ class ApiKeyBackend:
             )
         return records
 
-    async def fetch_record(self, appliance_id: str) -> dict:
+    async def fetch_record(self, appliance_id: str) -> dict[str, Any]:
         if appliance_id not in self._appliances:
             await self._list()
             if appliance_id not in self._appliances:
@@ -521,7 +521,7 @@ class ApiKeyBackend:
         self._states[appliance_id] = state
         self._add_listener(appliance_id)
 
-    def _record(self, appliance_id: str) -> dict:
+    def _record(self, appliance_id: str) -> dict[str, Any]:
         return build_record(
             self._appliances[appliance_id],
             self._info.get(appliance_id),
