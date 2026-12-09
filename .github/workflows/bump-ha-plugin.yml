@@ -29,6 +29,17 @@ jobs:
           sed -i 's/"frigidaire==[^"]*"/"frigidaire=='"$VERSION"'"/' \
             custom_components/frigidaire/manifest.json
           sed -i 's/^frigidaire==.*$/frigidaire=='"$VERSION"'/' requirements_test.txt
+      # PyPI's index can lag a fresh upload by minutes, and the PR's CI installs this version.
+      - name: Wait for PyPI to serve the release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          for _ in $(seq 30); do
+            python3 -m pip download --no-deps --no-cache-dir -q -d "$RUNNER_TEMP/wait" "frigidaire==$VERSION" && exit 0
+            sleep 20
+          done
+          echo "::error::frigidaire $VERSION was not installable from PyPI after 10 minutes"
+          exit 1
       - name: Open PR in home-assistant-frigidaire
         uses: peter-evans/create-pull-request@v8
         with:
