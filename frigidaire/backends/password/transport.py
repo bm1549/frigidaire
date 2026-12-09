@@ -19,7 +19,6 @@ from typing import NoReturn, TypeVar
 from urllib.parse import urlencode
 
 import requests
-import urllib3
 from requests import Response
 
 from ...exceptions import AuthenticationError, FrigidaireException, LoginError, SessionCapError
@@ -47,10 +46,6 @@ def _string(response: JsonObject, key: str, what: str) -> str:
 
 
 _LOGGER = logging.getLogger(__name__)
-
-# Frigidaire uses a self-signed certificate, which forces us to disable SSL verification
-# To keep our logs free of spam, we disable warnings on insecure requests
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 GLOBAL_API_URL = "https://api.ocp.electrolux.one"
 
@@ -624,7 +619,7 @@ class PasswordTransport:
         :return: The contents of 'data' in the resulting json
         """
         try:
-            response = self._session.get(f"{url}{path}", headers=headers, verify=False)
+            response = self._session.get(f"{url}{path}", headers=headers)
             return self.parse_response(response)
         except Exception as e:
             self.handle_request_exception(e, "GET", f"{url}{path}", headers, "")
@@ -648,7 +643,7 @@ class PasswordTransport:
         """
         try:
             encoded_data = urlencode(data) if form_encoding else json.dumps(data)
-            response = self._session.post(f"{url}{path}", data=encoded_data, headers=headers, verify=False)
+            response = self._session.post(f"{url}{path}", data=encoded_data, headers=headers)
             return self.parse_response(response)
         except Exception as e:
             self.handle_request_exception(e, "POST", f"{url}{path}", headers, json.dumps(data))
@@ -666,7 +661,7 @@ class PasswordTransport:
         """
         encoded_data = json.dumps(data)
         try:
-            response = self._session.put(f"{url}{path}", data=encoded_data, headers=headers, verify=False)
+            response = self._session.put(f"{url}{path}", data=encoded_data, headers=headers)
             return self.parse_response(response)
         except Exception as e:
             self.handle_request_exception(e, "PUT", f"{url}{path}", headers, encoded_data)

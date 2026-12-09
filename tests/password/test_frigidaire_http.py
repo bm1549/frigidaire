@@ -273,3 +273,17 @@ def test_send_command_uses_a_session_another_thread_just_minted(monkeypatch: pyt
 
     assert sent == ["Bearer valid-key", "Bearer from-other-thread"]
     assert reauths == []
+
+
+@responses.activate
+def test_requests_verify_the_servers_certificate() -> None:
+    """Every request checks the TLS certificate, as requests does by default."""
+    client = make_authenticated_client()
+    responses.add(responses.GET, APPLIANCES_URL, json=[], status=200)
+    responses.add(responses.PUT, f"{REGIONAL_URL}/appliance/api/v2/appliances/AC1/command", json={}, status=200)
+
+    client.get_appliances_raw()
+    _send(client, Action.set_mode(Mode.COOL))
+
+    assert responses.calls
+    assert all(call.request.req_kwargs["verify"] is not False for call in responses.calls)
