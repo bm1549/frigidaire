@@ -21,7 +21,7 @@ setuptools.setup(
     package_data={"frigidaire": ["py.typed"]},
     install_requires=[
         "requests>=2.25.1",
-        "electrolux-group-developer-sdk==0.7.0",
+        "electrolux-group-developer-sdk==0.7.1",
         "aiohttp>=3.12.2,<4",
         "PyJWT>=2.10.1,<3",
     ],
