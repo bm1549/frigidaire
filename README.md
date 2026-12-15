@@ -50,7 +50,7 @@ has no live updates: poll `get_appliances()`, or `refresh(appliance)` for one ap
 ## API key sign-in (beta)
 
 `ApiKeyBackend` uses the official Electrolux Group developer API, through the
-`electrolux-group-developer-sdk` package (pinned to 0.7.0). It is the option for accounts that
+`electrolux-group-developer-sdk` package (pinned to 0.8.0). It is the option for accounts that
 sign in with Google or Apple and so have no password. It is in beta: it is new, the SDK is
 pre-1.0, and how the official API reports some appliances may still differ from the app's API.
 
@@ -81,6 +81,10 @@ working, so `on_tokens(access_token, refresh_token)` is called with every new pa
 store it. `backend.tokens` is the pair in use now. Two programs, or two Home Assistant instances,
 that share one token pair log each other out: whichever refreshes second fails. Give each its own
 tokens from the portal.
+
+Like `PasswordBackend`, it takes an optional `session`, an `aiohttp.ClientSession` to send its
+requests and run the event stream on, and never closes it. Without one, the SDK opens a session for
+each request.
 
 Unlike the password backend it has live updates. `await client.listen(on_update)` runs the API's
 event stream until cancelled, reconnecting when it drops, and calls `on_update` with a fresh
