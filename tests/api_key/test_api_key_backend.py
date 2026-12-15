@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Any
+from unittest import mock
 
 import aiohttp
 import pytest
@@ -224,6 +225,25 @@ async def test_rotated_tokens_reach_on_tokens(sdk: SdkMock) -> None:
     assert refresh_call.kwargs["json"] == {"refreshToken": REFRESH_TOKEN}
     for call in sdk.calls("GET", APPLIANCES_URL):
         assert call.kwargs["headers"]["Authorization"] == f"Bearer {rotated}"
+
+
+async def test_given_session_carries_every_request_and_stays_open(sdk: SdkMock) -> None:
+    sdk.add("POST", REFRESH_URL, payload={"accessToken": make_jwt(3600), "refreshToken": "refresh-SECRET-2"})
+    sdk.serve([LEGACY_AC])
+    sdk.stream(STREAM_EVENT)
+    async with aiohttp.ClientSession() as session:
+        backend = make_backend(make_jwt(30), session=session)
+        connected = asyncio.Event()
+        with mock.patch("aiohttp.ClientSession") as new_session:
+            await backend.fetch_records()  # refreshes the tokens first
+            task = asyncio.create_task(backend.listen(lambda r: None, connected.set, lambda: None))
+            await asyncio.wait_for(connected.wait(), 5)
+            await _stop(task)
+            await backend.close()
+
+        new_session.assert_not_called()
+        assert len(sdk.calls("POST", REFRESH_URL)) == 1
+        assert not session.closed
 
 
 async def test_concurrent_requests_spend_the_refresh_token_once(sdk: SdkMock) -> None:

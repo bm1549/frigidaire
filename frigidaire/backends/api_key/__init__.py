@@ -159,9 +159,10 @@ class _TokenManager(TokenManager):
         refresh_token: str,
         api_key: str,
         on_token_update: Callable[[str, str, str], None] | None = None,
+        session: aiohttp.ClientSession | None = None,
     ) -> None:
         self._refresh_lock = asyncio.Lock()
-        super().__init__(access_token, refresh_token, api_key, on_token_update)
+        super().__init__(access_token, refresh_token, api_key, on_token_update, session=session)
 
     async def get_auth_data(self) -> AuthData:
         async with self._refresh_lock:
@@ -173,7 +174,10 @@ class _TokenManager(TokenManager):
             raise InvalidCredentialsException("Missing refresh token")
         try:
             data = await client_util.request(
-                method="POST", url=TOKEN_REFRESH_URL, json_body={"refreshToken": auth_data.refresh_token}
+                method="POST",
+                url=TOKEN_REFRESH_URL,
+                json_body={"refreshToken": auth_data.refresh_token},
+                session=self._session,
             )
         except aiohttp.ClientResponseError as exc:
             raise _refresh_error(exc) from None
@@ -291,6 +295,8 @@ class ApiKeyBackend:
         never at construction. Store the pair: the previous refresh token no longer works.
         Exceptions it raises are logged and otherwise ignored.
     :param user_agent: Prepended to the SDK's ``User-Agent``, to identify the caller.
+    :param session: The aiohttp session to send requests and run the event stream on, which the
+        backend never closes. Without one, the SDK opens a session for each request.
     """
 
     supports_live_updates = True
@@ -310,14 +316,17 @@ class ApiKeyBackend:
         *,
         on_tokens: TokenCallback | None = None,
         user_agent: str | None = None,
+        session: aiohttp.ClientSession | None = None,
     ) -> None:
         self._tokens = (access_token, refresh_token)
         self._on_tokens = on_tokens
         try:
-            self._token_manager = _TokenManager(access_token, refresh_token, api_key, self._tokens_updated)
+            self._token_manager = _TokenManager(
+                access_token, refresh_token, api_key, self._tokens_updated, session=session
+            )
         except Exception as exc:
             raise _map_error(exc, "load the tokens") from None
-        self._client = ApplianceClient(self._token_manager, external_user_agent=user_agent)
+        self._client = ApplianceClient(self._token_manager, external_user_agent=user_agent, session=session)
         self._appliances: dict[str, SdkAppliance] = {}  # list items, by id, in list order
         self._info: dict[str, ApplianceDetails] = {}  # info calls, by id, cached for good
         self._states: dict[str, ApplianceState] = {}  # the raw SDK state, by id
