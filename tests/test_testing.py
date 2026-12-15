@@ -14,7 +14,6 @@ from frigidaire.testing import (
     TELICA_CAPABILITIES,
     FakeAsyncFrigidaire,
     FakeBackend,
-    FakeFrigidaire,
     with_capabilities,
     with_reported,
 )
@@ -115,12 +114,11 @@ def test_with_capabilities_returns_a_copy_carrying_them() -> None:
     assert TELICA_CAPABILITIES["mode"]["values"]
 
 
-async def test_fakes_serve_the_capabilities_a_record_carries() -> None:
+async def test_the_fake_serves_the_capabilities_a_record_carries() -> None:
     record = with_capabilities(TELICA_AC, TELICA_CAPABILITIES)
 
-    (from_async,) = await FakeAsyncFrigidaire([record]).get_appliances()
-    (from_sync,) = FakeFrigidaire([record]).get_appliances()
-    (without,) = FakeFrigidaire([TELICA_AC]).get_appliances()
+    (served,) = await FakeAsyncFrigidaire([record]).get_appliances()
+    (without,) = await FakeAsyncFrigidaire([TELICA_AC]).get_appliances()
 
-    assert from_async.capabilities == from_sync.capabilities == TELICA_CAPABILITIES
+    assert served.capabilities == TELICA_CAPABILITIES
     assert without.capabilities is None

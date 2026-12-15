@@ -756,9 +756,8 @@ def parse_appliances(records: Iterable[Record]) -> list[Appliance]:
 #
 # Every command sequence lives here, once, as a pure function of the snapshot and the arguments.
 # A plan is the ordered list of actions to send, each the component list of one ``Action``
-# builder; a client sends every component in order, one request each. Both clients send these
-# plans, so the sync ``Frigidaire`` and ``AsyncFrigidaire`` put the same requests on the wire in
-# the same order, on every backend. Planning sends nothing, and an invalid argument raises before
+# builder; ``AsyncFrigidaire`` sends every component in order, one request each, so every backend
+# gets the same requests in the same order. Planning sends nothing, and an invalid argument raises before
 # anything is sent.
 
 

@@ -20,10 +20,6 @@ python_version = "3.10"
 strict = true
 files = ["frigidaire"]
 
-[[tool.mypy.overrides]]
-module = ["requests.*", "urllib3.*"]
-ignore_missing_imports = true
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]

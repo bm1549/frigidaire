@@ -4,33 +4,16 @@ A Python client for the Frigidaire 2.0 (Electrolux) cloud API, reverse-engineere
 app. It drives Frigidaire Wi-Fi air conditioners and dehumidifiers, and is the library behind the
 [Home Assistant Frigidaire integration](https://github.com/bm1549/home-assistant-frigidaire).
 
-There are two clients with the same commands and the same appliance snapshots:
+`AsyncFrigidaire(backend)` is the client. It is built from a backend, the way the account signs
+in: `PasswordBackend` signs in with the email and password of the Frigidaire app, and
+`ApiKeyBackend` (beta) with an API key for the official Electrolux API. Both are async throughout.
 
-- `Frigidaire(username, password, ...)`, the synchronous client. It is unchanged from 1.0, so
-  existing code keeps working as it is.
-- `AsyncFrigidaire(backend)`, the async client, new in 1.1. It is built from a backend, the way
-  the account signs in: `PasswordBackend` signs in with the email and password of the Frigidaire
-  app, and `ApiKeyBackend` (new in 1.2, beta) with an API key for the official Electrolux API.
-  New code, and anything running on an event loop, should use it.
+2.0 removed the synchronous `Frigidaire` client of 1.x, its `FakeFrigidaire`, and the 1.0 module
+paths (`frigidaire.rate_limit`, `frigidaire.session_store`, `frigidaire.signature_generator`).
+Code that used them can stay on 1.x, or move to `AsyncFrigidaire(PasswordBackend(...))`, which
+takes the same arguments and sends the same commands.
 
-## Quickstart: the sync client
-
-```python
-from frigidaire import Frigidaire, JsonFileSessionStore, Mode
-
-client = Frigidaire("email", "password", session_store=JsonFileSessionStore("session.json"))
-
-for appliance in client.get_appliances():
-    print(appliance, appliance.state, appliance.mode, appliance.ambient_temperature, appliance.temperature_unit)
-
-ac = client.get_appliances()[0]
-client.set_mode(ac, Mode.COOL)
-client.set_temperature(ac, 72)
-```
-
-The constructor signs in, and every call blocks while it makes its HTTP requests.
-
-## Quickstart: the async client
+## Quickstart
 
 ```python
 import asyncio
@@ -57,11 +40,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`PasswordBackend` takes the same arguments as the sync client. It runs the same blocking HTTP code
-on a worker thread, so it never stalls the event loop, and it shares each account's write
-throttle and re-authentication lock with any sync client in the same process. It has no live
-updates: poll `get_appliances()`, or `refresh(appliance)` for one appliance. `client.listen()`
-raises `NotImplementedError` on it.
+`PasswordBackend` takes the email and password, plus `session`: an `aiohttp.ClientSession` to
+send its requests on (an application such as Home Assistant passes its own). It never closes a
+session it is given; without one, it opens its own and closes it in `client.close()`. Every request
+runs on the event loop; only the session store's file reads and writes run on a worker thread. It
+has no live updates: poll `get_appliances()`, or `refresh(appliance)` for one appliance.
+`client.listen()` raises `NotImplementedError` on it.
 
 ## API key sign-in (beta)
 
@@ -69,7 +53,6 @@ raises `NotImplementedError` on it.
 `electrolux-group-developer-sdk` package (pinned to 0.7.0). It is the option for accounts that
 sign in with Google or Apple and so have no password. It is in beta: it is new, the SDK is
 pre-1.0, and how the official API reports some appliances may still differ from the app's API.
-It works with `AsyncFrigidaire` only; the sync `Frigidaire` stays email and password.
 
 It needs three values, all from the [Electrolux Group developer portal](https://developer.electrolux.one/).
 Sign in there with the account your appliances are on, then copy:
@@ -131,11 +114,10 @@ they do not cover.
 The `set_*` commands encode the protocol's ordering quirks (power-on before mode, re-sending the
 setpoint after a cold start, entering Dry mode before setting a humidity target), so callers only
 express intent. Each sequence is written once, as a planner in `frigidaire.model`
-(`plan_set_mode(appliance, mode)` and so on, which return the actions to send in order), and both
-clients send those plans one property per request, so they put the same requests on the wire.
+(`plan_set_mode(appliance, mode)` and so on, which return the actions to send in order), and the
+client sends those plans one property per request, so every backend gets the same requests.
 
-On heat-capable air conditioners, use `client.set_mode(ac, Mode.HEAT)` (awaited on the async
-client). Both `mode` and `mode_state` recognize `HEAT` regardless of firmware casing. Availability
+On heat-capable air conditioners, use `await client.set_mode(ac, Mode.HEAT)`. Both `mode` and `mode_state` recognize `HEAT` regardless of firmware casing. Availability
 depends on the appliance; recognizing the wire value does not imply that every air conditioner
 supports heating.
 
@@ -159,7 +141,7 @@ a model that reports its display light that way, and `set_sound` turns its beeps
 ## Sessions and the active-session cap
 
 Electrolux caps the number of active sessions per account (`cas_3403`). Pass a `session_store`
-(to `Frigidaire` or to `PasswordBackend`) so a still-valid session survives restarts instead of
+to `PasswordBackend` so a still-valid session survives restarts instead of
 lingering server-side. `SessionCapError` is raised when the cap is hit; back off and retry on the
 same session. `AuthenticationError` means the credentials were rejected and retrying will not
 help.
@@ -176,19 +158,15 @@ state, for example a target humidity outside Dry mode.
 
 ## Testing downstream code
 
-`frigidaire.testing` ships fakes for both clients and real sample records for a legacy window AC
+`frigidaire.testing` ships a fake backend and real sample records for a legacy window AC
 (`LEGACY_AC`), a newer portable AC (`TELICA_AC`) and a dehumidifier (`DEHUMIDIFIER`), with
 `with_reported(record, **changes)` to vary them. `with_capabilities(record, TELICA_CAPABILITIES)`
 gives a record a capabilities list (a real one from a Telica portable AC); every fake serves the
 list a record carries and fetches none.
 
-- `FakeFrigidaire(records)` is the sync `Frigidaire` with the HTTP layer replaced, unchanged from
-  1.0: it serves canned appliance records and records every `(setting, value)` it would have sent
-  in `commands`. Set `error` to make the next fetch fail; `fetch_count` counts fetch attempts.
-- `FakeBackend(records)` is a backend with no network. It records every `(key, value)` it would have
-  sent in `commands`. Set `error` to make connects and fetches fail, `command_error` to make
-  commands fail, and `supports_live_updates` to `True` to drive `listen()` with
-  `await backend.push(record)`. `FakeAsyncFrigidaire(records)` returns
-  `AsyncFrigidaire(FakeBackend(records))`; the fake is `client.backend`.
-
-Both run the real command plans and parsing unchanged.
+`FakeBackend(records)` is a backend with no network. It records every `(key, value)` it would have
+sent in `commands`. Set `error` to make connects and fetches fail, `command_error` to make
+commands fail, and `supports_live_updates` to `True` to drive `listen()` with
+`await backend.push(record)`. `FakeAsyncFrigidaire(records)` returns
+`AsyncFrigidaire(FakeBackend(records))`; the fake is `client.backend`. It runs the real command
+plans and parsing unchanged.

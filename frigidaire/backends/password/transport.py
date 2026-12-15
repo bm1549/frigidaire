@@ -1,118 +1,137 @@
-"""The email-and-password transport, reverse-engineered from the Frigidaire 2.0 app.
+"""The email-and-password transport on aiohttp, reverse-engineered from the Frigidaire 2.0 app.
 
-Blocking code on ``requests``: Gigya login, the session store, the active-session cap,
-write throttling, retries and the re-authentication lock. ``PasswordBackend`` runs it
-on a worker thread, and the synchronous ``Frigidaire`` client of 1.x extends it.
+The Gigya login, the session store, the active-session cap, write throttling, retries and the
+re-authentication lock. Its rules: reuse a stored session before logging in, retry on the existing
+session before re-authenticating, never log in again after the session cap (cas_3403), throttle
+writes per account, read each appliance's capabilities list once. Every request runs on the event
+loop; only the session store, which may touch files, runs on a worker thread.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import gzip
 import json
 import logging
-import random
-import threading
 import time
-from collections.abc import Callable, Mapping
-from typing import NoReturn, TypeVar
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import TypeVar
 from urllib.parse import urlencode
 
-import requests
-from requests import Response
+import aiohttp
 
 from ...exceptions import AuthenticationError, FrigidaireException, LoginError, SessionCapError
 from ..base import CommandValue, JsonObject, JsonValue, Record, is_record
-from .rate_limit import RateLimiter, wrap_session_request
+from .protocol import (
+    _CREDENTIAL_ERROR_CODES,
+    _NO_CAPABILITIES_STATUSES,
+    APPLIANCES_PATH,
+    CLIENT_ID,
+    CLIENT_SECRET,
+    GLOBAL_API_URL,
+    SESSION_CAP_ERROR_CODE,
+    USERS_CURRENT_PATH,
+    _generate_nonce,
+    _list_of_objects,
+    _object,
+    _string,
+    auth_headers,
+    capabilities_path,
+    command_path,
+    frigidaire_headers,
+    raise_request_error,
+)
+from .rate_limit import SCOPED_LIMITERS, RateLimiter, send_throttled
 from .session_store import SessionStore
 from .signature_generator import get_signature
 
-T = TypeVar("T")
-
-
-def _object(value: JsonValue, what: str) -> JsonObject:
-    """``value`` if it is a JSON object; raises otherwise. Never puts the body in the message."""
-    if not isinstance(value, dict):
-        raise FrigidaireException(f"Unexpected {what} response: expected an object, got {type(value).__name__}")
-    return value
-
-
-def _string(response: JsonObject, key: str, what: str) -> str:
-    """A string field of a response; raises when it is missing or not a string."""
-    value = response.get(key)
-    if not isinstance(value, str):
-        raise FrigidaireException(f"Unexpected {what} response: no {key}")
-    return value
-
+_T = TypeVar("_T")
 
 _LOGGER = logging.getLogger(__name__)
 
-GLOBAL_API_URL = "https://api.ocp.electrolux.one"
-
-FRIGIDAIRE_API_KEY = "3BAfxFtCTdGbJ74udWvSe6ZdPugP8GcKz3nSJVfg"
-CLIENT_SECRET = (
-    "26SGRupOJaxv4Y1npjBsScjJPuj7f8YTdGxJak3nhAnowCStsBAEzKtrEHsgbqUyh90"
-    "KFsoty7xXwMNuLYiSEcLqhGQryBM26i435hncaLqj5AuSvWaGNRTACi7ba5yu"
-)
-CLIENT_ID = "FrigidaireOneApp"
-FRIGIDAIRE_USER_AGENT = "Ktor client"
-AUTH_USER_AGENT = "Dalvik/2.1.0 (Linux; U; Android 12; sdk_gphone64_x86_64 Build/SE1A.220826.008)"
-
-SESSION_CAP_ERROR_CODE = "cas_3403"
-
-# Gigya login errorCodes that mean the credentials are rejected: invalid loginID or
-# password, and account disabled. Anything else is treated as transient.
-_CREDENTIAL_ERROR_CODES = frozenset({403042, 403041})
-
-# Statuses that mean an appliance has no capabilities list, so it is not asked for one again.
-_NO_CAPABILITIES_STATUSES = frozenset({400, 404, 405})
-
-# Limiters are keyed by account so multiple Frigidaire instances for the same
-# account share spacing — without this, a config-flow re-validation that runs
-# alongside a live entry would compete and trip cas_3403.
-_SCOPED_LIMITERS: dict[str, RateLimiter] = {}
-
-# Re-authentication is serialised per account for the same reason the limiter is
-# shared: when several threads fail at once, only the first should mint a new
-# session; the rest wait and reuse it.
-_SCOPED_REAUTH_LOCKS: dict[str, threading.Lock] = {}
-
-# Header names whose values are credentials; matched case-insensitively.
-_REDACT_HEADERS = frozenset({"authorization", "x-api-key"})
-
-# Top-level JSON keys whose values are credentials in auth-flow request bodies.
-_REDACT_PAYLOAD_KEYS = frozenset(
-    {"password", "clientSecret", "apiKey", "oauth_token", "idToken", "id_token", "sig", "accessToken"}
-)
+# Re-authentication is serialised per account: when several requests fail at once, only the
+# first mints a new session; the rest wait and reuse it. Keyed like the write throttle
+# (SCOPED_LIMITERS), so a config-flow re-validation alongside a live entry shares both.
+_SCOPED_REAUTH_LOCKS: dict[str, asyncio.Lock] = {}
 
 
-def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
-    return {k: ("<redacted>" if k.lower() in _REDACT_HEADERS else v) for k, v in headers.items()}
+@dataclass(frozen=True)
+class _Response:
+    status: int
+    content_encoding: str | None
+    retry_after: str | None
+    content: bytes
 
 
-def _redact_payload(payload: str) -> str:
-    if not payload:
-        return payload
+def _parse_response(response: _Response) -> JsonValue:
+    """The body of a successful response; raises on any other status, with the platform error code."""
+    if response.status != 200:
+        # Extract the platform error code (e.g. cas_3403) so callers can classify the failure.
+        error_code: str | None = None
+        try:
+            body = json.loads(response.content)
+            if isinstance(body, dict) and isinstance(body.get("error"), str):
+                error_code = body["error"]
+        except Exception:
+            pass
+        error_class = SessionCapError if error_code == SESSION_CAP_ERROR_CODE else FrigidaireException
+        raise error_class(
+            f"Request failed with status {response.status}: {response.content!r}",
+            status_code=response.status,
+            error_code=error_code,
+        )
+
+    parsed: JsonValue
     try:
-        data = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
-        return payload
-    if not isinstance(data, dict):
-        return payload
-    return json.dumps({k: ("<redacted>" if k in _REDACT_PAYLOAD_KEYS else v) for k, v in data.items()})
-
-
-def _generate_nonce() -> str:
-    """
-    Generate a one-off random token to preserve the security of encrypted communication
-    """
-    return f"{str(int(time.time()))}_-{str(random.getrandbits(32))}"
+        if response.content_encoding == "gzip":
+            # aiohttp has already decoded a gzipped body, and the header stays; the server has
+            # also been seen to gzip a body twice.
+            try:
+                parsed = json.loads(gzip.decompress(response.content).decode("utf-8"))
+            except gzip.BadGzipFile:
+                parsed = json.loads(response.content)
+        elif response.content == b"":
+            # The server says it was JSON, but it was not
+            parsed = {}
+        else:
+            parsed = json.loads(response.content)
+    except Exception as e:
+        _LOGGER.error(e)
+        raise FrigidaireException(f"Received an unexpected response:\n{response.content!r}") from e
+    return parsed
 
 
 class PasswordTransport:
-    """
-    The blocking HTTP client for the Frigidaire 2.0 API, signed in with email and password.
-    This was reverse-engineered from the Frigidaire 2.0 App.
+    """The HTTP client for the Frigidaire 2.0 API, signed in with email and password.
+
+    Nothing is sent until :meth:`authenticate`.
+
+    :param username: The account's login, generally an email
+    :param password: The account's password
+    :param session: The aiohttp session to send requests on, which this transport never closes.
+                    Without one, it opens its own on first use and closes it in :meth:`close`.
+    :param session_key: A previously authenticated session key. Overrides the session store.
+    :param regional_base_url: The account's regional API (e.g. https://api.us.ocp.electrolux.one).
+    :param session_store: Where to load the session from and persist it to. The store always ends
+                    up holding the session in use, so a still-valid token survives restarts instead
+                    of lingering server-side until Electrolux's active-session cap (cas_3403) locks
+                    the account.
+    :param timeout: Per-request timeout in seconds (default 15.0). None leaves the session's own.
+    :param country_code: Country used to find the account's identity provider. Defaults to "US".
+    :param rate_limit_min_interval: Minimum seconds between writes (default 1.25).
+    :param rate_limit_jitter: Random jitter added to that spacing to smooth bursts (default 0.25).
+    :param rate_limit_methods: HTTP methods to throttle (default POST/PUT/PATCH/DELETE).
+    :param rate_limit_scope_key: Key for sharing the throttle and re-auth lock (default: username).
+    :param max_retries_on_429: Max retries on 429/423 before giving up (default 4).
+    :param max_retry_after: Cap on the server's Retry-After header in seconds (default 60.0).
+    :param session_max_retries: How many times to re-run a failed operation before giving up
+                    (default 2): the first extra attempt retries on the existing session, the last
+                    re-authenticates first. The session cap (cas_3403) is never retried. 0 disables
+                    session retries.
+    :param session_retry_backoff: Seconds to sleep before each session retry, scaled by attempt
+                    number (default 0.0 = no delay).
     """
 
     def __init__(
@@ -120,6 +139,7 @@ class PasswordTransport:
         username: str,
         password: str,
         *,
+        session: aiohttp.ClientSession | None = None,
         session_key: str | None = None,
         regional_base_url: str | None = None,
         session_store: SessionStore | None = None,
@@ -133,101 +153,49 @@ class PasswordTransport:
         max_retry_after: float = 60.0,
         session_max_retries: int = 2,
         session_retry_backoff: float = 0.0,
-    ):
-        """
-        Initializes a new instance of the Frigidaire API and authenticates against it
-        :param username: The username to log in to Frigidaire. Generally, this is an email
-        :param password: The password to log in to Frigidaire
-        :param session_key: A previously authenticated session key. Overrides the session store.
-        :param regional_base_url: Regional base URL for the API user account
-                            (e.g., https://api.us.ocp.electrolux.one for U.S. accounts).
-        :param session_store: Where to load the session from and persist it to. The store always
-                            ends up holding the session the client is using, so a still-valid
-                            token survives restarts instead of lingering server-side until
-                            Electrolux's active-session cap (cas_3403) locks the account.
-        :param timeout: Per-request HTTP timeout in seconds (default 15.0). None disables the default.
-        :param country_code: Country code from which to derive regional base URL. Defaults to "US".
-        :param rate_limit_min_interval: Minimum seconds between mutating requests (default 1.25).
-        :param rate_limit_jitter: Random jitter added to spacing to smooth bursts (default 0.25).
-        :param rate_limit_methods: HTTP methods to throttle (default POST/PUT/PATCH/DELETE).
-        :param rate_limit_scope_key: Key for sharing a limiter across instances (default: username).
-        :param max_retries_on_429: Max retries on 429/423 before giving up (default 4).
-        :param max_retry_after: Cap on the server's Retry-After header in seconds (default 60.0).
-        :param session_max_retries: How many times to re-run a failed operation before giving up
-                            (default 2): the first extra attempt retries on the existing session,
-                            the last re-authenticates first. The session cap (cas_3403) is never
-                            retried. 0 disables session retries entirely.
-        :param session_retry_backoff: Seconds to sleep before each session retry, scaled by attempt
-                            number (default 0.0 = no delay).
-        """
+    ) -> None:
         self.username = username
         self.password = password
         self.country_code = country_code
+        self.session_key: str | None = session_key
+        self.regional_base_url = regional_base_url
         self._session_store = session_store
+        self._load_from_store = session_key is None and session_store is not None
         self._session_max_retries = session_max_retries
         self._session_retry_backoff = session_retry_backoff
 
-        if session_key is None and session_store is not None:
-            session_key, regional_base_url = session_store.load()
-        self.session_key: str | None = session_key
-        self.regional_base_url = regional_base_url
+        self._http = session
+        self._owns_http = session is None
+        self._timeout = aiohttp.ClientTimeout(total=timeout) if timeout is not None else None
 
-        self._session = requests.Session()
         scope = rate_limit_scope_key or username
-        limiter = _SCOPED_LIMITERS.setdefault(scope, RateLimiter(rate_limit_min_interval, rate_limit_jitter))
-        self._reauth_lock = _SCOPED_REAUTH_LOCKS.setdefault(scope, threading.Lock())
-        self._session.request = wrap_session_request(  # type: ignore[method-assign]
-            self._session.request,
-            limiter,
-            rate_limit_methods,
-            max_retry_after,
-            max_retries_on_429,
-            default_timeout=timeout,
-        )
+        self._limiter = SCOPED_LIMITERS.setdefault(scope, RateLimiter(rate_limit_min_interval, rate_limit_jitter))
+        self._reauth_lock = _SCOPED_REAUTH_LOCKS.setdefault(scope, asyncio.Lock())
+        self._rate_limit_methods = rate_limit_methods
+        self._max_retries_on_429 = max_retries_on_429
+        self._max_retry_after = max_retry_after
 
-        self.authenticate()
+        self._capabilities: dict[str, JsonObject | None] = {}
+
+    def __repr__(self) -> str:
+        return f"PasswordTransport(username={self.username!r})"
 
     # --- authentication ---
 
-    def get_headers_frigidaire(self, method: str, include_bearer_token: bool) -> dict[str, str]:
-        to_return = {
-            "x-api-key": FRIGIDAIRE_API_KEY,
-            "Authorization": "Bearer"
-            if not (self.session_key and include_bearer_token)
-            else f"Bearer {self.session_key}",
-            "Accept": "application/json",
-            "Accept-Charset": "UTF-8",
-            "User-Agent": FRIGIDAIRE_USER_AGENT,
-        }
-        if method.upper() != "GET":
-            to_return["Content-Type"] = "application/json"
-        return to_return
+    async def authenticate(self) -> None:
+        """Reuse the current session if the server still accepts it, otherwise log in.
 
-    @staticmethod
-    def get_headers_auth(method: str) -> dict[str, str]:
-        to_return = {"User-Agent": AUTH_USER_AGENT, "Accept-Encoding": "gzip", "connection": "close"}
-        if method.upper() != "GET":
-            to_return["Content-Type"] = "application/x-www-form-urlencoded"
-        return to_return
-
-    def _test_connection(self) -> None:
-        """Raises unless the current session key is accepted by the regional API."""
-        self.get_request(
-            self.regional_base_url,
-            "/one-account-user/api/v1/users/current?countryDetails=true",
-            self.get_headers_frigidaire("GET", include_bearer_token=True),
-        )
-
-    def authenticate(self) -> None:
-        """
-        Authenticates with the Frigidaire API.
-
-        Reuses the current session key if the server still accepts it, otherwise runs the full
-        login flow. Either way the session store (if any) ends up holding the session in use.
+        The first call loads the session from the store, unless a session key was given. Either
+        way the store ends up holding the session in use.
 
         :raises AuthenticationError: if the credentials are rejected
+        :raises SessionCapError: if the stored session hit the active-session cap; no new login is tried
         :raises FrigidaireException: if any step fails or returns an unexpected response
         """
+        if self._load_from_store:
+            assert self._session_store is not None
+            self.session_key, self.regional_base_url = await asyncio.to_thread(self._session_store.load)
+            self._load_from_store = False
 
         if not self.regional_base_url:
             self.session_key = None
@@ -235,10 +203,10 @@ class PasswordTransport:
         if self.session_key:
             _LOGGER.debug("Authentication requested but session key is present, testing session key")
             try:
-                self._test_connection()
+                await self.get_request(self.regional_base_url, USERS_CURRENT_PATH, self._headers("GET"))
                 _LOGGER.debug("Session key is still valid, doing nothing")
-                self._persist_session()
-                return None
+                await self._persist_session()
+                return
             except SessionCapError:
                 # Logging in again would mint yet another session; that is what hit the cap.
                 raise
@@ -246,31 +214,36 @@ class PasswordTransport:
                 _LOGGER.debug("Session key is invalid, re-authenticating")
                 self.session_key = None
 
+        await self._log_in()
+        _LOGGER.debug("Authentication successful, storing new session key")
+        await self._persist_session()
+
+    async def _log_in(self) -> None:
+        """The full login: client token, identity provider, Gigya login, JWT, token exchange.
+
+        Updates ``session_key`` and ``regional_base_url`` as it learns them.
+
+        :raises AuthenticationError: if the credentials are rejected
+        :raises FrigidaireException: if any step fails or returns an unexpected response
+        """
+        path = "/one-account-authorization/api/v1/token"
         data: dict[str, str] = {
             "grantType": "client_credentials",
             "clientId": CLIENT_ID,
             "clientSecret": CLIENT_SECRET,
             "scope": "",
         }
-        session_key_response = self._post_dict(
-            GLOBAL_API_URL,
-            "/one-account-authorization/api/v1/token",
-            self.get_headers_frigidaire("POST", include_bearer_token=False),
-            data,
-        )
-        self.session_key = _string(session_key_response, "accessToken", "token")
+        response = _object(await self.post_request(GLOBAL_API_URL, path, frigidaire_headers("POST", None), data), path)
+        self.session_key = _string(response, "accessToken", "token")
 
-        identity_providers_response = self._get_list_of_dicts(
-            GLOBAL_API_URL,
-            f"/one-account-user/api/v1/identity-providers?brand=frigidaire&countryCode={self.country_code}",
-            self.get_headers_frigidaire("GET", include_bearer_token=True),
-        )
-        if not identity_providers_response:
+        path = f"/one-account-user/api/v1/identity-providers?brand=frigidaire&countryCode={self.country_code}"
+        identity_providers = _list_of_objects(await self.get_request(GLOBAL_API_URL, path, self._headers("GET")), path)
+        if not identity_providers:
             raise FrigidaireException("Unexpected identity-providers response: empty")
-        identity_provider = identity_providers_response[0]
-        identity_domain = _string(identity_provider, "domain", "identity-providers")
-        identity_api_key = _string(identity_provider, "apiKey", "identity-providers")
-        self.regional_base_url = _string(identity_provider, "httpRegionalBaseUrl", "identity-providers")
+        identity_domain = _string(identity_providers[0], "domain", "identity-providers")
+        identity_api_key = _string(identity_providers[0], "apiKey", "identity-providers")
+        self.regional_base_url = _string(identity_providers[0], "httpRegionalBaseUrl", "identity-providers")
+        accounts_url = f"https://accounts.{identity_domain}"
 
         data = {
             "apiKey": identity_api_key,
@@ -280,38 +253,29 @@ class PasswordTransport:
             "sdk": "Android_6.2.1",
             "targetEnv": "mobile",
         }
-        get_ids_response = self._post_dict(
-            f"https://socialize.{identity_domain}",
-            "/socialize.getIDs",
-            self.get_headers_auth("POST"),
-            data,
-            form_encoding=True,
+        path = "/socialize.getIDs"
+        response = _object(
+            await self.post_request(f"https://socialize.{identity_domain}", path, auth_headers("POST"), data, True),
+            path,
         )
-
-        auth_gmid = _string(get_ids_response, "gmid", "getIDs")
-        auth_ucid = _string(get_ids_response, "ucid", "getIDs")
+        gmid = _string(response, "gmid", "getIDs")
+        ucid = _string(response, "ucid", "getIDs")
 
         data = {
             "apiKey": identity_api_key,
             "format": "json",
-            "gmid": auth_gmid,
+            "gmid": gmid,
             "httpStatusCodes": "false",
             "loginID": self.username,
             "nonce": _generate_nonce(),
             "password": self.password,
             "sdk": "Android_6.2.1",
             "targetEnv": "mobile",
-            "ucid": auth_ucid,
+            "ucid": ucid,
         }
-        login_response = self._post_dict(
-            f"https://accounts.{identity_domain}",
-            "/accounts.login",
-            self.get_headers_auth("POST"),
-            data,
-            form_encoding=True,
-        )
-
-        session_info = login_response.get("sessionInfo")
+        path = "/accounts.login"
+        response = _object(await self.post_request(accounts_url, path, auth_headers("POST"), data, True), path)
+        session_info = response.get("sessionInfo")
         if (
             not isinstance(session_info, dict)
             or not isinstance(session_info.get("sessionToken"), str)
@@ -321,92 +285,74 @@ class PasswordTransport:
             # codes that mean the credentials themselves are rejected are AuthenticationError;
             # transient account states (e.g. 206001 "pending registration") must stay retryable.
             # The body is not included in the message: it echoes account details.
-            error_code = login_response.get("errorCode")
+            error_code = response.get("errorCode")
             error_class = AuthenticationError if error_code in _CREDENTIAL_ERROR_CODES else LoginError
             raise error_class(f"Failed to authenticate, sessionInfo was not in response (errorCode={error_code})")
-
-        auth_session_token = _string(session_info, "sessionToken", "login")
-        auth_session_secret = _string(session_info, "sessionSecret", "login")
+        session_token = _string(session_info, "sessionToken", "login")
+        session_secret = _string(session_info, "sessionSecret", "login")
 
         data = {
             "apiKey": identity_api_key,
             "fields": "country",
             "format": "json",
-            "gmid": auth_gmid,
+            "gmid": gmid,
             "httpStatusCodes": "false",
             "nonce": _generate_nonce(),
-            "oauth_token": auth_session_token,
+            "oauth_token": session_token,
             "sdk": "Android_6.2.1",
             "targetEnv": "mobile",
             "timestamp": str(int(time.time())),
-            "ucid": auth_ucid,
+            "ucid": ucid,
         }
-        sig = get_signature(auth_session_secret, "POST", f"https://accounts.{identity_domain}/accounts.getJWT", data)
+        sig = get_signature(session_secret, "POST", f"{accounts_url}/accounts.getJWT", data)
         if sig is None:
             raise FrigidaireException("Failed to compute request signature for accounts.getJWT")
         data["sig"] = sig
-        jwt_response = self._post_dict(
-            f"https://accounts.{identity_domain}",
-            "/accounts.getJWT",
-            self.get_headers_auth("POST"),
-            data,
-            form_encoding=True,
-        )
-
-        auth_jwt = _string(jwt_response, "id_token", "getJWT")
+        path = "/accounts.getJWT"
+        response = _object(await self.post_request(accounts_url, path, auth_headers("POST"), data, True), path)
+        jwt = _string(response, "id_token", "getJWT")
 
         data = {
             "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
             "clientId": CLIENT_ID,
-            "idToken": auth_jwt,
+            "idToken": jwt,
             "scope": "",
         }
-        frigidaire_auth_response = self._post_dict(
-            self.regional_base_url,
-            "/one-account-authorization/api/v1/token",
-            self.get_headers_frigidaire("POST", include_bearer_token=False),
-            data,
+        path = "/one-account-authorization/api/v1/token"
+        response = _object(
+            await self.post_request(self.regional_base_url, path, frigidaire_headers("POST", None), data), path
         )
-
-        access_token = frigidaire_auth_response.get("accessToken")
+        access_token = response.get("accessToken")
         if not isinstance(access_token, str):
             raise FrigidaireException("Failed to authenticate, accessToken was not in response")
-
-        _LOGGER.debug("Authentication successful, storing new session key")
         self.session_key = access_token
-        self._persist_session()
 
-    def _persist_session(self) -> None:
+    async def _persist_session(self) -> None:
         """Hand the session in use to the store. Best-effort: a failing store must never sink authentication."""
         if self._session_store is None or self.session_key is None:
             return
         try:
-            self._session_store.save(self.session_key, self.regional_base_url)
+            await asyncio.to_thread(self._session_store.save, self.session_key, self.regional_base_url)
         except Exception:
             _LOGGER.exception("Session store failed to save the session")
 
-    def _re_authenticate(self) -> None:
-        self.session_key = None
-        self.authenticate()
+    async def _with_reauth(self, fn: Callable[[], Awaitable[_T]]) -> _T:
+        """Run ``fn``, retrying on the existing session before falling back to re-authentication.
 
-    def _with_reauth(self, fn: Callable[[], T]) -> T:
-        """Run fn(), retrying on the existing session before falling back to re-authentication.
+        Re-authenticating mints a new server-side session, and Electrolux caps active sessions
+        (cas_3403). Because tokens stay valid for a long time, an abandoned session lingers and
+        these accumulate until the account is locked out. A transient failure (timeout, 5xx) does
+        not mean the session is invalid, so the same request is retried on the existing session
+        first, and only the last attempt re-authenticates. cas_3403 is never retried.
 
-        Re-authenticating mints a new server-side session, and Electrolux caps active
-        sessions (cas_3403). Because tokens stay valid for a long time, an abandoned
-        session lingers and these accumulate until the account is locked out. A transient
-        failure (timeout, 5xx) does not mean our session is invalid, so we first retry the
-        same request on the existing session and only re-authenticate if that also fails.
-        cas_3403 is never retried or re-authenticated — that only makes things worse.
-
-        Re-authentication is serialised by a per-account lock: a thread that failed while
-        another was minting a new session reuses that session instead of minting its own.
+        Re-authentication is serialised per account: a request that failed while another was
+        logging in reuses that new session instead of minting its own.
         """
         last_attempt = self._session_max_retries
         for attempt in range(last_attempt + 1):
             key_before = self.session_key
             try:
-                return fn()
+                return await fn()
             except SessionCapError:
                 _LOGGER.debug("Session cap hit - try again later")
                 raise
@@ -414,26 +360,26 @@ class PasswordTransport:
                 if attempt == last_attempt:
                     raise
                 if attempt == last_attempt - 1:
-                    with self._reauth_lock:
+                    async with self._reauth_lock:
                         if self.session_key == key_before:
                             _LOGGER.debug("Retry failed - attempting to re-authenticate")
-                            self._re_authenticate()
+                            self.session_key = None
+                            await self.authenticate()
                         else:
                             _LOGGER.debug("Another request already re-authenticated - retrying with the new session")
                 else:
                     _LOGGER.debug("Request failed - retrying on the existing session")
                 if self._session_retry_backoff:
-                    time.sleep(self._session_retry_backoff * (attempt + 1))
+                    await asyncio.sleep(self._session_retry_backoff * (attempt + 1))
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _headers(self, method: str) -> dict[str, str]:
+        return frigidaire_headers(method, self.session_key)
 
     # --- appliances ---
 
-    def _fetch_raw_appliances(self) -> list[Record]:
-        response = self.get_request(
-            self.regional_base_url,
-            "/appliance/api/v2/appliances?includeMetadata=true",
-            self.get_headers_frigidaire("GET", include_bearer_token=True),
-        )
+    async def _fetch_raw_appliances(self) -> list[Record]:
+        response = await self.get_request(self.regional_base_url, APPLIANCES_PATH, self._headers("GET"))
         if not isinstance(response, list):
             raise FrigidaireException(f"Unexpected appliances response: expected a list, got {type(response).__name__}")
         records = []
@@ -446,28 +392,22 @@ class PasswordTransport:
                 _LOGGER.warning("Skipping malformed appliance record (applianceId=%r)", appliance_id)
         return records
 
-    def get_appliances_raw(self) -> list[Record]:
-        """
-        Fetch every appliance record on the account, with its current reported state, in one
-        request. Will authenticate if the request fails. The first fetch that sees an appliance
+    async def get_appliances_raw(self) -> list[Record]:
+        """Every appliance record on the account, with its reported state, in one request.
+
+        Re-authenticates if the request keeps failing. The first fetch that sees an appliance
         also reads its capabilities list; see :meth:`_attach_capabilities`.
-        :return: The raw records, unparsed
         """
         _LOGGER.debug("Listing appliances")
-        return self._attach_capabilities(self._with_reauth(self._fetch_raw_appliances))
+        return await self._attach_capabilities(await self._with_reauth(self._fetch_raw_appliances))
 
-    def _fetch_raw_capabilities(self, appliance_id: str) -> JsonObject | None:
-        """One appliance's capabilities list, in one request, or ``None`` when it has none."""
-        result = self.get_request(
-            self.regional_base_url,
-            f"/appliance/api/v2/appliances/{appliance_id}/capabilities",
-            self.get_headers_frigidaire("GET", include_bearer_token=True),
-        )
+    async def _fetch_raw_capabilities(self, appliance_id: str) -> JsonObject:
+        result = await self.get_request(self.regional_base_url, capabilities_path(appliance_id), self._headers("GET"))
         if not isinstance(result, dict):
             raise FrigidaireException(f"Unexpected capabilities response: {type(result).__name__}")
         return result
 
-    def _attach_capabilities(self, records: list[Record]) -> list[Record]:
+    async def _attach_capabilities(self, records: list[Record]) -> list[Record]:
         """Put each appliance's capabilities list in ``applianceData["capabilities"]``.
 
         The list does not change, so it is read once per appliance and kept for the life of this
@@ -479,19 +419,18 @@ class PasswordTransport:
         session counts towards the account's cap (cas_3403). A record that already carries
         capabilities is left as it is.
         """
-        cache: dict[str, JsonObject | None] = self.__dict__.setdefault("_capabilities", {})
         for record in records:
-            data = record.get("applianceData") if isinstance(record, dict) else None
-            appliance_id = record.get("applianceId") if isinstance(record, dict) else None
+            data = record.get("applianceData")
+            appliance_id = record.get("applianceId")
             if not isinstance(data, dict) or not isinstance(appliance_id, str) or "capabilities" in data:
                 continue
-            if appliance_id not in cache:
+            if appliance_id not in self._capabilities:
                 try:
-                    cache[appliance_id] = self._fetch_raw_capabilities(appliance_id)
+                    self._capabilities[appliance_id] = await self._fetch_raw_capabilities(appliance_id)
                 except FrigidaireException as exc:
                     permanent = exc.status_code in _NO_CAPABILITIES_STATUSES
                     if permanent:
-                        cache[appliance_id] = None
+                        self._capabilities[appliance_id] = None
                     _LOGGER.warning(
                         "Could not read the capabilities of appliance %s (status %s); %s",
                         appliance_id,
@@ -499,132 +438,64 @@ class PasswordTransport:
                         "it has none" if permanent else "will retry on the next fetch",
                     )
                     continue
-            capabilities = cache[appliance_id]
+            capabilities = self._capabilities[appliance_id]
             if capabilities is not None:
                 data["capabilities"] = copy.deepcopy(capabilities)
         return records
 
-    def send_command(self, appliance_id: str, key: str, value: CommandValue) -> None:
-        """
-        Sends one property to an appliance in one request. Will authenticate if the request fails.
-        :param appliance_id: The appliance to send the property to
-        :param key: The property name
-        :param value: The property value
-        """
-        path = f"/appliance/api/v2/appliances/{appliance_id}/command"
+    async def send_command(self, appliance_id: str, key: str, value: CommandValue) -> None:
+        """Send one property to an appliance in one request. Re-authenticates if the request keeps failing."""
         data: dict[str, CommandValue] = {key: value}
 
-        def send() -> None:
+        async def send() -> None:
             # Built on every attempt, so a retry after re-authentication carries the new session.
-            headers = self.get_headers_frigidaire("PUT", include_bearer_token=True)
-            self.put_request(self.regional_base_url, path, headers, data)
+            await self.put_request(self.regional_base_url, command_path(appliance_id), self._headers("PUT"), data)
 
-        self._with_reauth(send)
+        await self._with_reauth(send)
 
-    def close(self) -> None:
-        """Release the HTTP connection pool."""
-        self._session.close()
+    async def close(self) -> None:
+        """Close the HTTP session if this transport opened it; a session passed in is left open."""
+        if self._owns_http and self._http is not None:
+            await self._http.close()
+            self._http = None
 
     # --- HTTP ---
 
-    def _post_dict(
-        self,
-        url: str | None,
-        path: str,
-        headers: dict[str, str],
-        data: Mapping[str, JsonValue],
-        form_encoding: bool = False,
-    ) -> JsonObject:
-        return _object(self.post_request(url, path, headers, data, form_encoding), path)
+    def _session(self) -> aiohttp.ClientSession:
+        if self._http is None:
+            self._http = aiohttp.ClientSession()
+        return self._http
 
-    def _get_list_of_dicts(self, url: str | None, path: str, headers: dict[str, str]) -> list[JsonObject]:
-        response = self.get_request(url, path, headers)
-        if not isinstance(response, list):
-            raise FrigidaireException(f"Unexpected {path} response: expected a list, got {type(response).__name__}")
-        return [_object(item, path) for item in response]
+    async def _send(self, method: str, url: str, headers: dict[str, str], body: str | None) -> _Response:
+        async def once() -> _Response:
+            async with self._session().request(
+                method, url, data=body, headers=headers, timeout=self._timeout
+            ) as response:
+                return _Response(
+                    response.status,
+                    response.headers.get("Content-Encoding"),
+                    response.headers.get("Retry-After"),
+                    await response.read(),
+                )
 
-    @staticmethod
-    def parse_response(response: Response) -> JsonValue:
-        """
-        Parses a response from the Frigidaire API
-        :param response: The raw response from the requests lib
-        :return: The data in the response, if the response was successful and there is data present
-        """
-        if response.status_code != 200:
-            # Extract the platform error code (e.g. cas_3403) so callers can classify the
-            # failure structurally instead of scanning the traceback string.
-            error_code: str | None = None
-            try:
-                body = response.json()
-                if isinstance(body, dict):
-                    error_code = body.get("error")
-            except Exception:
-                pass
-            error_class = SessionCapError if error_code == SESSION_CAP_ERROR_CODE else FrigidaireException
-            raise error_class(
-                f"Request failed with status {response.status_code}: {response.content!r}",
-                status_code=response.status_code,
-                error_code=error_code,
-            )
-
-        response_dict: JsonValue
-        try:
-            if response.headers.get("Content-Encoding") == "gzip":
-                # Hack: Often, the server indicates "Content-Encoding: gzip" but does not send gzipped data
-                try:
-                    data = gzip.decompress(response.content)
-                    response_dict = json.loads(data.decode("utf-8"))
-                except gzip.BadGzipFile:
-                    response_dict = response.json()
-            elif response.content == b"":
-                # The server says it was JSON, but it was not
-                response_dict = {}
-            else:
-                response_dict = response.json()
-        except Exception as e:
-            _LOGGER.error(e)
-            raise FrigidaireException(f"Received an unexpected response:\n{response.content!r}") from e
-
-        return response_dict
-
-    @staticmethod
-    def handle_request_exception(
-        e: Exception, method: str, fullpath: str, headers: dict[str, str], payload: str
-    ) -> NoReturn:
-        # Don't log `e` directly: parse_response wraps response bodies into the
-        # exception message, and auth-endpoint bodies contain tokens. Callers
-        # who need it can inspect __cause__ on the raised exception.
-        safe_headers = _redact_headers(headers)
-        safe_payload = _redact_payload(payload)
-        error_str = (
-            f"Error processing request ({type(e).__name__}):\n"
-            f"{method} {fullpath}\nheaders={safe_headers}\npayload={safe_payload}\n"
+        return await send_throttled(
+            once,
+            method,
+            url,
+            self._limiter,
+            self._rate_limit_methods,
+            self._max_retry_after,
+            self._max_retries_on_429,
         )
-        _LOGGER.warning(error_str)
-        # Preserve the exception class and structured fields so callers can still
-        # recognise the failure (e.g. the cas_3403 session cap).
-        error_class = type(e) if isinstance(e, FrigidaireException) else FrigidaireException
-        raise error_class(
-            error_str,
-            status_code=getattr(e, "status_code", None),
-            error_code=getattr(e, "error_code", None),
-        ) from e
 
-    def get_request(self, url: str | None, path: str, headers: dict[str, str]) -> JsonValue:
-        """
-        Makes a get request to the Frigidaire API and parses the result
-        :param url: Base URL for the request (no slashes)
-        :param path: The path to the resource, including query params
-        :param headers: Headers to include in the request
-        :return: The contents of 'data' in the resulting json
-        """
+    async def get_request(self, url: str | None, path: str, headers: dict[str, str]) -> JsonValue:
+        """GET ``url + path`` and return the parsed body."""
         try:
-            response = self._session.get(f"{url}{path}", headers=headers)
-            return self.parse_response(response)
+            return _parse_response(await self._send("GET", f"{url}{path}", headers, None))
         except Exception as e:
-            self.handle_request_exception(e, "GET", f"{url}{path}", headers, "")
+            raise_request_error(e, "GET", f"{url}{path}", headers, "", _LOGGER)
 
-    def post_request(
+    async def post_request(
         self,
         url: str | None,
         path: str,
@@ -632,36 +503,19 @@ class PasswordTransport:
         data: Mapping[str, JsonValue],
         form_encoding: bool = False,
     ) -> JsonValue:
-        """
-        Makes a post request to the Frigidaire API and parses the result
-        :param url: Base URL for the request (no slashes)
-        :param path: The path to the resource, including query params
-        :param headers: Headers to include in the request
-        :param data: The data to include in the body of the request
-        :param form_encoding: Whether to form-encode data. If false, encodes as json
-        :return: The contents of 'data' in the resulting json
-        """
+        """POST ``data`` to ``url + path``, as JSON or form-encoded, and return the parsed body."""
         try:
-            encoded_data = urlencode(data) if form_encoding else json.dumps(data)
-            response = self._session.post(f"{url}{path}", data=encoded_data, headers=headers)
-            return self.parse_response(response)
+            body = urlencode(data) if form_encoding else json.dumps(data)
+            return _parse_response(await self._send("POST", f"{url}{path}", headers, body))
         except Exception as e:
-            self.handle_request_exception(e, "POST", f"{url}{path}", headers, json.dumps(data))
+            raise_request_error(e, "POST", f"{url}{path}", headers, json.dumps(data), _LOGGER)
 
-    def put_request(
+    async def put_request(
         self, url: str | None, path: str, headers: dict[str, str], data: Mapping[str, JsonValue]
     ) -> JsonValue:
-        """
-        Makes a put request to the Frigidaire API and parses the result
-        :param url: Base URL for the request (no slashes)
-        :param headers: Headers to include in the request
-        :param path: The path to the resource, including query params
-        :param data: The data to include in the body of the request
-        :return: The contents of 'data' in the resulting json
-        """
-        encoded_data = json.dumps(data)
+        """PUT ``data`` as JSON to ``url + path`` and return the parsed body."""
+        body = json.dumps(data)
         try:
-            response = self._session.put(f"{url}{path}", data=encoded_data, headers=headers)
-            return self.parse_response(response)
+            return _parse_response(await self._send("PUT", f"{url}{path}", headers, body))
         except Exception as e:
-            self.handle_request_exception(e, "PUT", f"{url}{path}", headers, encoded_data)
+            raise_request_error(e, "PUT", f"{url}{path}", headers, body, _LOGGER)

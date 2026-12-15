@@ -1,10 +1,12 @@
-"""Tests for RateLimiter and wrap_session_request."""
+"""Tests for RateLimiter and send_throttled."""
 
-from unittest.mock import MagicMock
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 import pytest
 
-from frigidaire.backends.password.rate_limit import RateLimiter, _parse_retry_after_seconds, wrap_session_request
+from frigidaire.backends.password.rate_limit import RateLimiter, _parse_retry_after_seconds, send_throttled
 
 # --- _parse_retry_after_seconds ---
 
@@ -21,7 +23,7 @@ def test_parse_retry_after(value: str | None, expected: float | None) -> None:
 
 
 class FakeClock:
-    """Monkey-patchable replacement for time.monotonic and time.sleep."""
+    """Replaces time.monotonic and asyncio.sleep: sleeping moves the clock instead of waiting."""
 
     def __init__(self) -> None:
         self.now = 0.0
@@ -30,7 +32,7 @@ class FakeClock:
     def monotonic(self) -> float:
         return self.now
 
-    def sleep(self, seconds: float) -> None:
+    async def sleep(self, seconds: float) -> None:
         self.sleep_calls.append(seconds)
         self.now += seconds
 
@@ -39,135 +41,137 @@ class FakeClock:
 def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     c = FakeClock()
     monkeypatch.setattr("frigidaire.backends.password.rate_limit.time.monotonic", c.monotonic)
-    monkeypatch.setattr("frigidaire.backends.password.rate_limit.time.sleep", c.sleep)
+    monkeypatch.setattr("frigidaire.backends.password.rate_limit.asyncio.sleep", c.sleep)
     return c
 
 
-def test_first_wait_does_not_sleep(clock: FakeClock) -> None:
-    """The very first call has no prior timestamp to honor."""
-    RateLimiter(min_interval=1.0).wait()
-    assert clock.sleep_calls == []
+def test_first_slot_is_free(clock: FakeClock) -> None:
+    assert RateLimiter(min_interval=1.0).reserve() == 0.0
 
 
-def test_second_wait_sleeps_for_min_interval(clock: FakeClock) -> None:
-    limiter = RateLimiter(min_interval=1.25)
-    limiter.wait()  # establishes next_ok_at = 1.25
-    clock.now = 0.5  # 0.75s too early
-    limiter.wait()
-    assert clock.sleep_calls == [pytest.approx(0.75)]
-
-
-def test_wait_after_interval_elapsed_does_not_sleep(clock: FakeClock) -> None:
+def test_the_next_slot_is_min_interval_later(clock: FakeClock) -> None:
     limiter = RateLimiter(min_interval=1.0)
-    limiter.wait()
-    clock.now = 5.0  # well past next_ok_at
-    limiter.wait()
-    assert clock.sleep_calls == []
+    limiter.reserve()
+    clock.now = 0.25
+    assert limiter.reserve() == pytest.approx(0.75)
 
 
-def test_cool_down_extends_next_ok(clock: FakeClock) -> None:
+def test_concurrent_callers_queue_up(clock: FakeClock) -> None:
+    limiter = RateLimiter(min_interval=1.0)
+    assert [limiter.reserve() for _ in range(3)] == [0.0, 1.0, 2.0]
+
+
+def test_a_slot_after_the_interval_is_free(clock: FakeClock) -> None:
+    limiter = RateLimiter(min_interval=1.0)
+    limiter.reserve()
+    clock.now = 5.0
+    assert limiter.reserve() == 0.0
+
+
+def test_jitter_adds_up_to_its_bound(clock: FakeClock) -> None:
+    limiter = RateLimiter(min_interval=1.0, jitter=0.5)
+    limiter.reserve()
+    assert 1.0 <= limiter.reserve() <= 1.5
+
+
+def test_cool_down_pushes_the_next_slot_back(clock: FakeClock) -> None:
     limiter = RateLimiter(min_interval=0.0)
     limiter.cool_down(3.0)
-    limiter.wait()
-    assert clock.sleep_calls == [pytest.approx(3.0)]
+    assert limiter.reserve() == pytest.approx(3.0)
 
 
-def test_cool_down_negative_is_noop(clock: FakeClock) -> None:
-    limiter = RateLimiter(min_interval=0.0)
+def test_cool_down_never_brings_the_next_slot_forward(clock: FakeClock) -> None:
+    limiter = RateLimiter(min_interval=10.0)
+    limiter.reserve()
+    limiter.cool_down(1.0)
     limiter.cool_down(-5.0)
-    limiter.wait()
-    assert clock.sleep_calls == []
+    assert limiter.reserve() == pytest.approx(10.0)
 
 
-# --- wrap_session_request ---
+# --- send_throttled ---
 
 
-def _ok_response(status: int = 200, retry_after: str | None = None) -> MagicMock:
-    headers = {"Retry-After": retry_after} if retry_after else {}
-    return MagicMock(status_code=status, headers=headers)
+@dataclass
+class Resp:
+    status: int
+    retry_after: str | None = None
 
 
-def test_wrapped_request_pass_through(clock: FakeClock) -> None:
-    inner = MagicMock(return_value=_ok_response(200))
+class Server:
+    """Answers each send with the next response, counting the sends."""
+
+    def __init__(self, *responses: Resp) -> None:
+        self._responses = list(responses)
+        self.sends = 0
+
+    async def __call__(self) -> Resp:
+        self.sends += 1
+        return self._responses.pop(0)
+
+
+async def test_a_success_passes_through(clock: FakeClock) -> None:
+    server = Server(Resp(200))
+    assert (await send_throttled(server, "GET", "https://x", RateLimiter(0.0))).status == 200
+    assert server.sends == 1 and clock.sleep_calls == []
+
+
+async def test_writes_wait_for_their_slot_and_reads_do_not(clock: FakeClock) -> None:
+    limiter = RateLimiter(min_interval=2.0)
+    for method in ("PUT", "POST", "GET"):
+        await send_throttled(Server(Resp(200)), method, "https://x", limiter)
+    assert clock.sleep_calls == [2.0]
+
+
+async def test_rl_methods_choose_what_is_throttled(clock: FakeClock) -> None:
+    limiter = RateLimiter(min_interval=2.0)
+    for _ in range(2):
+        await send_throttled(Server(Resp(200)), "GET", "https://x", limiter, rl_methods={"GET"})
+    assert clock.sleep_calls == [2.0]
+
+
+async def test_a_429_waits_for_retry_after_then_retries(clock: FakeClock) -> None:
+    server = Server(Resp(429, "3"), Resp(200))
+    assert (await send_throttled(server, "GET", "https://x", RateLimiter(0.0))).status == 200
+    assert server.sends == 2 and clock.sleep_calls == [3.0]
+
+
+async def test_a_423_is_retried_like_a_429(clock: FakeClock) -> None:
+    server = Server(Resp(423), Resp(200))
+    assert (await send_throttled(server, "GET", "https://x", RateLimiter(0.0))).status == 200
+    assert clock.sleep_calls == [1.0]
+
+
+async def test_without_retry_after_the_backoff_doubles(clock: FakeClock) -> None:
+    server = Server(Resp(429), Resp(429), Resp(429), Resp(200))
+    await send_throttled(server, "GET", "https://x", RateLimiter(0.0))
+    assert clock.sleep_calls == [1.0, 2.0, 4.0]
+
+
+async def test_the_last_429_is_returned_after_max_retries(clock: FakeClock) -> None:
+    server = Server(Resp(429), Resp(429), Resp(429))
+    assert (await send_throttled(server, "GET", "https://x", RateLimiter(0.0), max_retries_on_429=2)).status == 429
+    assert server.sends == 3
+
+
+async def test_retry_after_is_capped_by_max_retry_after(clock: FakeClock) -> None:
+    server = Server(Resp(429, "9999"), Resp(200))
+    await send_throttled(server, "GET", "https://x", RateLimiter(0.0), max_retry_after=5.0)
+    assert clock.sleep_calls == [5.0]
+
+
+async def test_a_429_cools_down_the_accounts_writes(clock: FakeClock) -> None:
     limiter = RateLimiter(min_interval=0.0)
-    wrapped = wrap_session_request(inner, limiter)
-
-    resp = wrapped("GET", "https://example.com")
-    assert resp.status_code == 200
-    inner.assert_called_once()
-
-
-def test_wrapped_request_injects_default_timeout(clock: FakeClock) -> None:
-    inner = MagicMock(return_value=_ok_response(200))
-    wrapped = wrap_session_request(inner, RateLimiter(0.0), default_timeout=7.5)
-    wrapped("GET", "https://example.com")
-    inner.assert_called_with("GET", "https://example.com", timeout=7.5)
-
-
-def test_wrapped_request_preserves_caller_timeout(clock: FakeClock) -> None:
-    inner = MagicMock(return_value=_ok_response(200))
-    wrapped = wrap_session_request(inner, RateLimiter(0.0), default_timeout=15.0)
-    wrapped("GET", "https://example.com", timeout=2.0)
-    inner.assert_called_with("GET", "https://example.com", timeout=2.0)
-
-
-def test_wrapped_request_rate_limits_writes(clock: FakeClock) -> None:
-    inner = MagicMock(return_value=_ok_response(200))
-    limiter = RateLimiter(min_interval=1.5)
-    wrapped = wrap_session_request(inner, limiter)
-
-    wrapped("POST", "https://example.com")
-    wrapped("POST", "https://example.com")
-    # Second call should have slept ~1.5s before firing
-    assert clock.sleep_calls == [pytest.approx(1.5)]
-
-
-def test_wrapped_request_does_not_rate_limit_reads(clock: FakeClock) -> None:
-    inner = MagicMock(return_value=_ok_response(200))
-    wrapped = wrap_session_request(inner, RateLimiter(min_interval=1.5), default_timeout=None)
-    wrapped("GET", "https://example.com")
-    wrapped("GET", "https://example.com")
-    assert clock.sleep_calls == []
-
-
-def test_429_with_retry_after_sleeps_then_retries(clock: FakeClock) -> None:
-    inner = MagicMock(side_effect=[_ok_response(429, retry_after="2"), _ok_response(200)])
-    limiter = RateLimiter(min_interval=0.0)
-    wrapped = wrap_session_request(inner, limiter, max_retries_on_429=4)
-
-    resp = wrapped("GET", "https://example.com")
-    assert resp.status_code == 200
-    assert clock.sleep_calls == [pytest.approx(2.0)]
-    assert inner.call_count == 2
-
-
-def test_429_max_retries_returns_429(clock: FakeClock) -> None:
-    inner = MagicMock(return_value=_ok_response(429, retry_after="1"))
-    wrapped = wrap_session_request(inner, RateLimiter(0.0), max_retries_on_429=2)
-
-    resp = wrapped("GET", "https://example.com")
-    assert resp.status_code == 429
-    # 2 retries means 3 attempts total (initial + 2 retries)
-    assert inner.call_count == 3
-
-
-def test_retry_after_capped_by_max_retry_after(clock: FakeClock) -> None:
-    inner = MagicMock(side_effect=[_ok_response(429, retry_after="9999"), _ok_response(200)])
-    wrapped = wrap_session_request(inner, RateLimiter(0.0), max_retry_after=5.0, max_retries_on_429=4)
-
-    wrapped("GET", "https://example.com")
-    assert clock.sleep_calls == [pytest.approx(5.0)]
+    await send_throttled(Server(Resp(429, "4"), Resp(200)), "GET", "https://x", limiter)
+    clock.now = 0.0
+    assert limiter.reserve() == pytest.approx(4.0)
 
 
 # --- logging ---
 
 
-def test_429_retry_is_logged_as_warning(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
-    request = MagicMock(side_effect=[_ok_response(429, "2"), _ok_response(200)])
-    wrapped = wrap_session_request(request, RateLimiter(min_interval=0.0), max_retries_on_429=4)
-
+async def test_a_429_retry_is_logged_as_warning(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING", logger="frigidaire.rate_limit"):
-        assert wrapped("GET", "https://api.example/appliances").status_code == 200
+        await send_throttled(Server(Resp(429, "2"), Resp(200)), "GET", "https://api.example/appliances", RateLimiter(0))
 
     assert len(caplog.records) == 1
     assert caplog.records[0].name == "frigidaire.rate_limit"
@@ -176,38 +180,26 @@ def test_429_retry_is_logged_as_warning(clock: FakeClock, caplog: pytest.LogCapt
     assert "retrying in 2.0s" in caplog.text
 
 
-def test_429_give_up_is_logged_as_warning(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
-    request = MagicMock(side_effect=[_ok_response(429), _ok_response(429)])
-    wrapped = wrap_session_request(request, RateLimiter(min_interval=0.0), max_retries_on_429=1)
-
+async def test_giving_up_is_logged_as_warning(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING", logger="frigidaire.rate_limit"):
-        assert wrapped("PUT", "https://api.example/command").status_code == 429
+        server = Server(Resp(429), Resp(429))
+        await send_throttled(server, "PUT", "https://api.example/command", RateLimiter(0), max_retries_on_429=1)
 
     assert "giving up after 1 retry" in caplog.text
     assert caplog.text.count("HTTP 429") == 2
-    assert caplog.records[-1].name == "frigidaire.rate_limit"
 
 
-def test_later_retries_are_logged_at_debug(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
+async def test_later_retries_are_logged_at_debug(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
     """Only the first retry warns; sustained throttling stays out of the user's log."""
-    request = MagicMock(
-        side_effect=[_ok_response(429, "1"), _ok_response(429, "1"), _ok_response(429, "1"), _ok_response(200)]
-    )
-    wrapped = wrap_session_request(request, RateLimiter(min_interval=0.0), max_retries_on_429=4)
-
+    server = Server(Resp(429, "1"), Resp(429, "1"), Resp(429, "1"), Resp(200))
     with caplog.at_level("DEBUG", logger="frigidaire.rate_limit"):
-        assert wrapped("GET", "https://api.example/appliances").status_code == 200
+        await send_throttled(server, "GET", "https://api.example/appliances", RateLimiter(0))
 
     records = [r for r in caplog.records if r.name == "frigidaire.rate_limit"]
     assert [r.levelname for r in records] == ["WARNING", "DEBUG", "DEBUG"]
-    assert "giving up" not in caplog.text
 
 
-def test_successful_request_logs_nothing(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
-    request = MagicMock(return_value=_ok_response(200))
-    wrapped = wrap_session_request(request, RateLimiter(min_interval=0.0))
-
-    with caplog.at_level("WARNING", logger="frigidaire.rate_limit"):
-        wrapped("GET", "https://api.example/appliances")
-
+async def test_a_success_logs_nothing(clock: FakeClock, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("DEBUG", logger="frigidaire.rate_limit"):
+        await send_throttled(Server(Resp(200)), "GET", "https://api.example/appliances", RateLimiter(0))
     assert caplog.text == ""

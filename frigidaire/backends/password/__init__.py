@@ -1,10 +1,8 @@
-"""The email-and-password backend: today's Frigidaire 2.0 app login, run on a worker thread.
+"""The email-and-password backend: today's Frigidaire 2.0 app login, on aiohttp.
 
 Everything specific to this sign-in method lives in this package: the Gigya login, the session
-store, the active-session cap handling, write throttling and the re-authentication lock, plus the
-synchronous ``Frigidaire`` client of 1.x (``sync_client.py``) and its ``FakeFrigidaire``
-(``testing.py``). Shared code never imports from it, so it can be deleted without touching
-anything else.
+store, the active-session cap handling, write throttling and the re-authentication lock. Shared
+code never imports from it, so it can be deleted without touching anything else.
 """
 
 from __future__ import annotations
@@ -19,6 +17,8 @@ from .session_store import JsonFileSessionStore, SessionStore
 from .transport import PasswordTransport
 
 if TYPE_CHECKING:
+    import aiohttp
+
     from ..base import Backend
 
 __all__ = ["JsonFileSessionStore", "PasswordBackend", "PasswordTransport", "SessionStore"]
@@ -27,11 +27,13 @@ __all__ = ["JsonFileSessionStore", "PasswordBackend", "PasswordTransport", "Sess
 class PasswordBackend:
     """Signs in with the account's email and password, and polls; there is no live stream.
 
-    Wraps :class:`PasswordTransport` unchanged and runs each blocking call with
-    ``asyncio.to_thread``. :meth:`connect` logs in (reusing a still-valid stored session); the
-    other methods connect first if that has not happened yet.
+    Runs :class:`PasswordTransport` on the event loop: no request blocks or uses a thread.
+    :meth:`connect` logs in (reusing a still-valid stored session); the other methods connect
+    first if that has not happened yet.
 
-    Keyword arguments are passed to :class:`PasswordTransport`; see it for the defaults.
+    ``session`` is the aiohttp session to send requests on; the backend never closes a session it
+    was given. Without one it opens its own and closes it in :meth:`close`. The keyword arguments
+    are those of :class:`PasswordTransport`; see it for the defaults.
     """
 
     supports_live_updates = False
@@ -41,6 +43,7 @@ class PasswordBackend:
         username: str,
         password: str,
         *,
+        session: aiohttp.ClientSession | None = None,
         session_key: str | None = None,
         regional_base_url: str | None = None,
         session_store: SessionStore | None = None,
@@ -57,11 +60,13 @@ class PasswordBackend:
     ) -> None:
         self.username = username
         self._password = password
-        # The transport logs in when constructed, so it is built on a worker thread in connect().
+        # A new transport per login attempt until one succeeds, as when the transport logged in
+        # in its constructor: a failed first connect leaves nothing behind.
         self._new_transport = functools.partial(
             PasswordTransport,
             username,
             password,
+            session=session,
             session_key=session_key,
             regional_base_url=regional_base_url,
             session_store=session_store,
@@ -89,10 +94,16 @@ class PasswordBackend:
 
     async def connect(self) -> None:
         async with self._connect_lock:
-            if self._transport is None:
-                self._transport = await asyncio.to_thread(self._new_transport)
-            else:
-                await asyncio.to_thread(self._transport.authenticate)
+            if self._transport is not None:
+                await self._transport.authenticate()
+                return
+            transport = self._new_transport()
+            try:
+                await transport.authenticate()
+            except BaseException:
+                await transport.close()
+                raise
+            self._transport = transport
 
     async def _connected(self) -> PasswordTransport:
         if self._transport is None:
@@ -105,7 +116,7 @@ class PasswordBackend:
 
     async def fetch_records(self) -> list[Record]:
         transport = await self._connected()
-        return await asyncio.to_thread(transport.get_appliances_raw)
+        return await transport.get_appliances_raw()
 
     async def fetch_record(self, appliance_id: str) -> Record:
         # The API has no single-appliance read; the full list is one request either way.
@@ -116,7 +127,7 @@ class PasswordBackend:
 
     async def send(self, appliance_id: str, key: str, value: CommandValue) -> None:
         transport = await self._connected()
-        await asyncio.to_thread(transport.send_command, appliance_id, key, value)
+        await transport.send_command(appliance_id, key, value)
 
     async def listen(
         self,
@@ -128,7 +139,7 @@ class PasswordBackend:
 
     async def close(self) -> None:
         if self._transport is not None:
-            await asyncio.to_thread(self._transport.close)
+            await self._transport.close()
 
 
 if TYPE_CHECKING:
