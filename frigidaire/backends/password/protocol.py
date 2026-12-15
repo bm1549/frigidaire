@@ -1,11 +1,5 @@
-"""What the email-and-password backend puts on the wire, without doing any I/O.
-
-The blocking :class:`~.transport.PasswordTransport` (the 1.x sync client) and the async
-:class:`~.async_transport.AsyncPasswordTransport` (``PasswordBackend``) both speak this protocol, so
-the constants, headers, redaction and the login flow live here once. :func:`login_flow` is a
-generator: it yields each :class:`ApiRequest`, the transport sends it and sends back the parsed
-body, and the flow records what it learns in a :class:`LoginState`.
-"""
+"""The pieces of the email-and-password protocol that do no I/O: the app's constants, request
+headers, response narrowing and credential redaction. :mod:`.transport` sends the requests."""
 
 from __future__ import annotations
 
@@ -13,13 +7,10 @@ import json
 import logging
 import random
 import time
-from collections.abc import Generator, Mapping
-from dataclasses import dataclass, field
 from typing import NoReturn
 
-from ...exceptions import AuthenticationError, FrigidaireException, LoginError
+from ...exceptions import FrigidaireException
 from ..base import JsonObject, JsonValue
-from .signature_generator import get_signature
 
 GLOBAL_API_URL = "https://api.ocp.electrolux.one"
 
@@ -148,149 +139,3 @@ def raise_request_error(
         status_code=getattr(e, "status_code", None),
         error_code=getattr(e, "error_code", None),
     ) from e
-
-
-@dataclass(frozen=True)
-class ApiRequest:
-    """One request of the login flow. ``data`` is sent as JSON, or form-encoded with ``form_encoding``."""
-
-    method: str
-    base_url: str | None
-    path: str
-    headers: dict[str, str]
-    data: Mapping[str, JsonValue] = field(default_factory=dict)
-    form_encoding: bool = False
-
-
-@dataclass
-class LoginState:
-    """What the login flow has learned so far. It updates these as it goes, as the transport's
-    own attributes were updated before the flow moved here, so a flow that fails part-way leaves
-    the same state behind."""
-
-    session_key: str | None
-    regional_base_url: str | None
-
-
-LoginFlow = Generator[ApiRequest, JsonValue, None]
-
-
-def login_flow(username: str, password: str, country_code: str, state: LoginState) -> LoginFlow:
-    """The full email-and-password login: client token, identity provider, Gigya login, JWT, token exchange.
-
-    Yields each request and expects its parsed body back. On success ``state.session_key`` holds
-    the new session and ``state.regional_base_url`` the account's regional API.
-
-    :raises AuthenticationError: if the credentials are rejected
-    :raises FrigidaireException: if any step returns an unexpected response
-    """
-    path = "/one-account-authorization/api/v1/token"
-    data: dict[str, str] = {
-        "grantType": "client_credentials",
-        "clientId": CLIENT_ID,
-        "clientSecret": CLIENT_SECRET,
-        "scope": "",
-    }
-    session_key_response = _object(
-        (yield ApiRequest("POST", GLOBAL_API_URL, path, frigidaire_headers("POST", None), data)), path
-    )
-    state.session_key = _string(session_key_response, "accessToken", "token")
-
-    path = f"/one-account-user/api/v1/identity-providers?brand=frigidaire&countryCode={country_code}"
-    identity_providers_response = _list_of_objects(
-        (yield ApiRequest("GET", GLOBAL_API_URL, path, frigidaire_headers("GET", state.session_key))), path
-    )
-    if not identity_providers_response:
-        raise FrigidaireException("Unexpected identity-providers response: empty")
-    identity_provider = identity_providers_response[0]
-    identity_domain = _string(identity_provider, "domain", "identity-providers")
-    identity_api_key = _string(identity_provider, "apiKey", "identity-providers")
-    state.regional_base_url = _string(identity_provider, "httpRegionalBaseUrl", "identity-providers")
-
-    data = {
-        "apiKey": identity_api_key,
-        "format": "json",
-        "httpStatusCodes": "false",
-        "nonce": _generate_nonce(),
-        "sdk": "Android_6.2.1",
-        "targetEnv": "mobile",
-    }
-    path = "/socialize.getIDs"
-    get_ids_response = _object(
-        (yield ApiRequest("POST", f"https://socialize.{identity_domain}", path, auth_headers("POST"), data, True)), path
-    )
-    auth_gmid = _string(get_ids_response, "gmid", "getIDs")
-    auth_ucid = _string(get_ids_response, "ucid", "getIDs")
-
-    data = {
-        "apiKey": identity_api_key,
-        "format": "json",
-        "gmid": auth_gmid,
-        "httpStatusCodes": "false",
-        "loginID": username,
-        "nonce": _generate_nonce(),
-        "password": password,
-        "sdk": "Android_6.2.1",
-        "targetEnv": "mobile",
-        "ucid": auth_ucid,
-    }
-    path = "/accounts.login"
-    login_response = _object(
-        (yield ApiRequest("POST", f"https://accounts.{identity_domain}", path, auth_headers("POST"), data, True)), path
-    )
-
-    session_info = login_response.get("sessionInfo")
-    if (
-        not isinstance(session_info, dict)
-        or not isinstance(session_info.get("sessionToken"), str)
-        or not isinstance(session_info.get("sessionSecret"), str)
-    ):
-        # The identity provider answers 200 with an errorCode and no sessionInfo. Only the
-        # codes that mean the credentials themselves are rejected are AuthenticationError;
-        # transient account states (e.g. 206001 "pending registration") must stay retryable.
-        # The body is not included in the message: it echoes account details.
-        error_code = login_response.get("errorCode")
-        error_class = AuthenticationError if error_code in _CREDENTIAL_ERROR_CODES else LoginError
-        raise error_class(f"Failed to authenticate, sessionInfo was not in response (errorCode={error_code})")
-
-    auth_session_token = _string(session_info, "sessionToken", "login")
-    auth_session_secret = _string(session_info, "sessionSecret", "login")
-
-    data = {
-        "apiKey": identity_api_key,
-        "fields": "country",
-        "format": "json",
-        "gmid": auth_gmid,
-        "httpStatusCodes": "false",
-        "nonce": _generate_nonce(),
-        "oauth_token": auth_session_token,
-        "sdk": "Android_6.2.1",
-        "targetEnv": "mobile",
-        "timestamp": str(int(time.time())),
-        "ucid": auth_ucid,
-    }
-    sig = get_signature(auth_session_secret, "POST", f"https://accounts.{identity_domain}/accounts.getJWT", data)
-    if sig is None:
-        raise FrigidaireException("Failed to compute request signature for accounts.getJWT")
-    data["sig"] = sig
-    path = "/accounts.getJWT"
-    jwt_response = _object(
-        (yield ApiRequest("POST", f"https://accounts.{identity_domain}", path, auth_headers("POST"), data, True)), path
-    )
-    auth_jwt = _string(jwt_response, "id_token", "getJWT")
-
-    data = {
-        "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
-        "clientId": CLIENT_ID,
-        "idToken": auth_jwt,
-        "scope": "",
-    }
-    path = "/one-account-authorization/api/v1/token"
-    frigidaire_auth_response = _object(
-        (yield ApiRequest("POST", state.regional_base_url, path, frigidaire_headers("POST", None), data)), path
-    )
-
-    access_token = frigidaire_auth_response.get("accessToken")
-    if not isinstance(access_token, str):
-        raise FrigidaireException("Failed to authenticate, accessToken was not in response")
-    state.session_key = access_token

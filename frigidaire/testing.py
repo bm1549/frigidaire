@@ -5,9 +5,6 @@
   so the real client, command plans and parsing run unchanged.
 - ``FakeAsyncFrigidaire(records)`` is an :class:`~frigidaire.client.AsyncFrigidaire` on a fresh
   ``FakeBackend``.
-- ``FakeFrigidaire(records)`` is the synchronous ``Frigidaire`` with the transport replaced, as in
-  1.0. It belongs to the password backend and is imported from there on first use, so this module
-  imports no backend.
 - ``LEGACY_AC``, ``TELICA_AC`` and ``DEHUMIDIFIER`` are real sample records; ``with_reported``
   varies them. ``TELICA_CAPABILITIES`` is a real capabilities list; ``with_capabilities`` puts a
   list in a record, which is how every fake serves ``Appliance.capabilities``.
@@ -17,8 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import importlib
-from typing import TYPE_CHECKING
 
 from .backends.base import CommandValue, ConnectionCallback, JsonObject, JsonValue, Record, RecordCallback
 from .client import AsyncFrigidaire
@@ -279,18 +274,3 @@ def FakeAsyncFrigidaire(
     The fake is ``client.backend``; annotate it as ``FakeBackend`` to reach its helpers.
     """
     return AsyncFrigidaire(FakeBackend(records, email=email, supports_live_updates=supports_live_updates))
-
-
-# Names served from a backend package on first use, so importing this module imports no backend.
-_FROM_BACKENDS = {"FakeFrigidaire": "frigidaire.backends.password.testing"}
-
-if TYPE_CHECKING:
-    from .backends.password.testing import FakeFrigidaire as FakeFrigidaire
-
-
-def __getattr__(name: str) -> object:
-    if name in _FROM_BACKENDS:
-        value = getattr(importlib.import_module(_FROM_BACKENDS[name]), name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

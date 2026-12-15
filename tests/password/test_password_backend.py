@@ -1,8 +1,7 @@
 """The password backend: login, records from the one list call, and errors, all on the event loop.
 
-The async transport underneath is tested in test_async_transport.py; the sync transport of the 1.x
-client in the other test_* modules. Command sequences are tested once, as plans, in
-tests/test_planners.py.
+The transport underneath is tested in test_transport.py. Command sequences are tested once, as
+plans, in tests/test_planners.py.
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from frigidaire import (
     PasswordBackend,
     SessionCapError,
 )
-from frigidaire.backends.password import AsyncPasswordTransport
+from frigidaire.backends.password import PasswordTransport
 from frigidaire.testing import DEHUMIDIFIER, LEGACY_AC
 from tests.password.helpers import (
     APPLIANCES_URL,
@@ -35,8 +34,6 @@ from tests.password.helpers import (
     HttpMock,
     stub_full_login,
 )
-
-pytestmark = pytest.mark.usefixtures("no_requests")
 
 PASSWORD = "test-password-do-not-leak"
 
@@ -63,7 +60,7 @@ async def test_connect_runs_the_full_login_and_reports_the_username(http: HttpMo
 
     await backend.connect()
 
-    assert isinstance(backend.transport, AsyncPasswordTransport)
+    assert isinstance(backend.transport, PasswordTransport)
     assert backend.transport.session_key == "FINAL-ACCESS-TOKEN"
     assert await backend.account_email() == "user@example.com"
     assert http.urls() == LOGIN_URLS
@@ -123,14 +120,14 @@ async def test_rejected_password_raises_authentication_error_without_the_passwor
 
 async def test_a_failed_first_connect_closes_what_it_opened(http: HttpMock, monkeypatch: pytest.MonkeyPatch) -> None:
     http.add("POST", LOGIN_URLS[0], status=500)
-    closed: list[AsyncPasswordTransport] = []
-    real_close = AsyncPasswordTransport.close
+    closed: list[PasswordTransport] = []
+    real_close = PasswordTransport.close
 
-    async def close(self: AsyncPasswordTransport) -> None:
+    async def close(self: PasswordTransport) -> None:
         closed.append(self)
         await real_close(self)
 
-    monkeypatch.setattr(AsyncPasswordTransport, "close", close)
+    monkeypatch.setattr(PasswordTransport, "close", close)
     backend = PasswordBackend("user@example.com", PASSWORD, **NO_RATE_LIMIT)  # type: ignore[arg-type]
 
     with pytest.raises(FrigidaireException):

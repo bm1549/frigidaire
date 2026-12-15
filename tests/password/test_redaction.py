@@ -1,7 +1,7 @@
 """Regression: credentials must not appear in error logs or exceptions.
 
 Issue #41 in this repo had a user paste their full bearer token into a public
-GitHub issue because handle_request_exception logged unredacted headers.
+GitHub issue because the failed-request log (now raise_request_error) logged unredacted headers.
 Auth-flow payloads also contain plaintext passwords and tokens.
 """
 
@@ -11,7 +11,9 @@ import logging
 import pytest
 
 from frigidaire import FrigidaireException
-from frigidaire.backends.password.transport import PasswordTransport, _redact_headers, _redact_payload
+from frigidaire.backends.password.protocol import _redact_headers, _redact_payload, raise_request_error
+
+_LOGGER = logging.getLogger("frigidaire.backends.password.transport")
 
 FAKE_JWT = "eyJhbGciOiJIUzI1NiJ9.test-payload.test-signature"
 FAKE_API_KEY = "test-api-key-do-not-leak"
@@ -65,7 +67,7 @@ def test_redact_payload_passes_through_non_json() -> None:
     assert _redact_payload("[1, 2, 3]") == "[1, 2, 3]"
 
 
-def test_handle_request_exception_redacts_in_message_and_log(caplog: pytest.LogCaptureFixture) -> None:
+def test_raise_request_error_redacts_in_message_and_log(caplog: pytest.LogCaptureFixture) -> None:
     headers = {
         "Authorization": f"Bearer {FAKE_JWT}",
         "x-api-key": FAKE_API_KEY,
@@ -74,9 +76,7 @@ def test_handle_request_exception_redacts_in_message_and_log(caplog: pytest.LogC
     payload = json.dumps({"loginID": "user@example.com", "password": FAKE_PASSWORD})
     caplog.set_level(logging.WARNING)
     with pytest.raises(FrigidaireException) as exc_info:
-        PasswordTransport.handle_request_exception(
-            RuntimeError("boom"), "POST", "https://example.com/login", headers, payload
-        )
+        raise_request_error(RuntimeError("boom"), "POST", "https://example.com/login", headers, payload, _LOGGER)
 
     leaked = (FAKE_JWT, FAKE_API_KEY, FAKE_PASSWORD)
     for secret in leaked:
@@ -87,13 +87,13 @@ def test_handle_request_exception_redacts_in_message_and_log(caplog: pytest.LogC
     assert "user@example.com" in str(exc_info.value)
 
 
-def test_handle_request_exception_does_not_log_inner_exception_unredacted(
+def test_raise_request_error_does_not_log_inner_exception_unredacted(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Inner FrigidaireExceptions from parse_response carry the response body,
+    """Inner FrigidaireExceptions from _parse_response carry the response body,
     which for auth endpoints can contain tokens."""
     inner = FrigidaireException(f'Request failed with status 200: b\'{{"id_token": "{FAKE_JWT}"}}\'')
     caplog.set_level(logging.WARNING)
     with pytest.raises(FrigidaireException):
-        PasswordTransport.handle_request_exception(inner, "POST", "https://example.com/jwt", {}, "")
+        raise_request_error(inner, "POST", "https://example.com/jwt", {}, "", _LOGGER)
     assert FAKE_JWT not in caplog.text, "inner exception leaked a token into the warning log"

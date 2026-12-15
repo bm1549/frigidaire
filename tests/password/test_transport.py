@@ -1,4 +1,4 @@
-"""The async password transport on aiohttp: the same wire, retries and limits as the sync transport."""
+"""The password transport on aiohttp: the login, sessions, retries, limits and parsing."""
 
 from __future__ import annotations
 
@@ -11,11 +11,10 @@ from urllib.parse import parse_qs
 
 import aiohttp
 import pytest
-import responses
 
 from frigidaire import AuthenticationError, FrigidaireException, JsonFileSessionStore, LoginError, SessionCapError
-from frigidaire.backends.password import async_transport
-from frigidaire.backends.password.async_transport import AsyncPasswordTransport
+from frigidaire.backends.password import transport as transport_module
+from frigidaire.backends.password.protocol import CLIENT_SECRET, FRIGIDAIRE_API_KEY
 from frigidaire.backends.password.rate_limit import SCOPED_LIMITERS
 from frigidaire.backends.password.transport import PasswordTransport
 from frigidaire.testing import LEGACY_AC
@@ -30,19 +29,18 @@ from tests.password.helpers import (
     HttpMock,
     stub_full_login,
 )
-from tests.password.test_authenticate import _stub_full_auth
 
 PASSWORD = "test-password-do-not-leak"
 
 
-def _transport(**overrides: object) -> AsyncPasswordTransport:
+def _transport(**overrides: object) -> PasswordTransport:
     kwargs: dict[str, object] = {"session_key": "valid-key", "regional_base_url": REGIONAL_URL, **NO_RATE_LIMIT}
     kwargs.update(overrides)
-    return AsyncPasswordTransport("user@example.com", PASSWORD, **kwargs)  # type: ignore[arg-type]
+    return PasswordTransport("user@example.com", PASSWORD, **kwargs)  # type: ignore[arg-type]
 
 
 @pytest.fixture
-async def transport() -> AsyncPasswordTransport:
+async def transport() -> PasswordTransport:
     """A transport with a valid session, which nothing has been sent on yet."""
     t = _transport()
     yield t  # type: ignore[misc]
@@ -58,55 +56,72 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
         sleeps.append(delay)
 
     monkeypatch.setattr("frigidaire.backends.password.rate_limit.asyncio.sleep", fake_sleep)
-    monkeypatch.setattr("frigidaire.backends.password.async_transport.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("frigidaire.backends.password.transport.asyncio.sleep", fake_sleep)
     return sleeps
 
 
-def _wire(method: str, url: str, headers: dict[str, str], body: str | bytes | None) -> tuple[object, ...]:
-    """A request without its one-off values (nonce, timestamp, signature), for comparing transports."""
-    if isinstance(body, bytes):
-        body = body.decode()
-    if not body:
-        fields: object = None
-    elif headers.get("Content-Type") == "application/x-www-form-urlencoded":
-        fields = {k: v for k, (v,) in parse_qs(body, keep_blank_values=True).items()}
-    else:
-        fields = json.loads(body)
-    if isinstance(fields, dict):
-        fields = {k: v for k, v in fields.items() if k not in ("nonce", "timestamp", "sig")}
-    return method, url, sorted(headers.items()), fields
+def _form(body: str | None) -> dict[str, str]:
+    assert body is not None
+    return {k: v for k, (v,) in parse_qs(body, keep_blank_values=True).items()}
 
 
 # --- login ---
 
 
-async def test_login_sends_exactly_what_the_sync_transport_sends(http: HttpMock) -> None:
+async def test_the_login_sends_the_apps_six_requests(http: HttpMock) -> None:
     stub_full_login(http)
     t = _transport(session_key=None, regional_base_url=None)
     await t.authenticate()
     await t.close()
 
-    responses.start()
-    try:
-        _stub_full_auth()
-        PasswordTransport("user@example.com", PASSWORD, **NO_RATE_LIMIT)  # type: ignore[arg-type]
-        sync_calls = [
-            _wire(c.request.method or "", c.request.url or "", dict(c.request.headers), c.request.body)
-            for c in responses.calls
-        ]
-    finally:
-        responses.stop()
-        responses.reset()
-
-    async_calls = [_wire(c.method, c.url, c.headers, c.body) for c in http.calls]
-    # Same requests and bodies; requests adds its own defaults (Connection, Content-Length, ...)
-    # to the headers the transport sets, aiohttp adds them later, so compare those the transport set.
-    assert [(m, u, f) for m, u, _, f in async_calls] == [(m, u, f) for m, u, _, f in sync_calls]
-    for (*_, async_headers, _f), (*_, sync_headers, _g) in zip(async_calls, sync_calls, strict=True):
-        assert set(async_headers) <= set(sync_headers)  # type: ignore[arg-type]
     assert http.urls() == LOGIN_URLS
+    assert [c.method for c in http.calls] == ["POST", "GET", "POST", "POST", "POST", "POST"]
+    token, providers, get_ids, login, get_jwt, exchange = http.calls
+
+    assert token.json() == {
+        "grantType": "client_credentials",
+        "clientId": "FrigidaireOneApp",
+        "clientSecret": CLIENT_SECRET,
+        "scope": "",
+    }
+    assert token.headers["Authorization"] == "Bearer"
+    assert token.headers["x-api-key"] == FRIGIDAIRE_API_KEY
+    assert token.headers["Content-Type"] == "application/json"
+    assert providers.headers["Authorization"] == "Bearer temp-bootstrap-token"
+    assert "Content-Type" not in providers.headers
+
+    for gigya in (get_ids, login, get_jwt):
+        assert gigya.headers["Content-Type"] == "application/x-www-form-urlencoded"
+        assert gigya.headers["User-Agent"].startswith("Dalvik/")
+        assert _form(gigya.body)["apiKey"] == "gigya-api-key"
+        assert _form(gigya.body)["nonce"]
+    assert _form(login.body)["loginID"] == "user@example.com"
+    assert _form(login.body)["password"] == PASSWORD
+    assert (_form(login.body)["gmid"], _form(login.body)["ucid"]) == ("GMID", "UCID")
+    assert _form(get_jwt.body)["oauth_token"] == "SESSION-TOK"
+    assert _form(get_jwt.body)["sig"]
+
+    assert exchange.json() == {
+        "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "clientId": "FrigidaireOneApp",
+        "idToken": "JWT-TOKEN",
+        "scope": "",
+    }
     assert t.session_key == "FINAL-ACCESS-TOKEN"
     assert t.regional_base_url == REGIONAL_URL
+
+
+async def test_the_identity_provider_is_looked_up_for_the_country(http: HttpMock) -> None:
+    url = f"{LOGIN_URLS[1].split('?')[0]}?brand=frigidaire&countryCode=CA"
+    http.add("GET", url, json=[])
+    stub_full_login(http)
+    t = _transport(session_key=None, regional_base_url=None, country_code="CA")
+
+    with pytest.raises(FrigidaireException, match="identity-providers response: empty"):
+        await t.authenticate()
+
+    assert http.urls()[1] == url
+    await t.close()
 
 
 async def test_the_login_carries_the_password_only_to_the_identity_provider(http: HttpMock) -> None:
@@ -120,7 +135,12 @@ async def test_the_login_carries_the_password_only_to_the_identity_provider(http
     assert http.calls[1].headers["Authorization"] == "Bearer temp-bootstrap-token"
 
 
-@pytest.mark.parametrize(("error_code", "error"), [(403042, AuthenticationError), (206001, LoginError)])
+@pytest.mark.parametrize(
+    ("error_code", "error"),
+    # Invalid credentials and a disabled account are rejections; 206001 (registration pending,
+    # HA issue #77) recovers on its own, so callers must retry rather than ask for a password.
+    [(403042, AuthenticationError), (403041, AuthenticationError), (206001, LoginError)],
+)
 async def test_a_login_without_a_session_tells_rejected_credentials_from_other_states(
     http: HttpMock, error_code: int, error: type[Exception]
 ) -> None:
@@ -240,9 +260,7 @@ async def test_a_failing_store_never_sinks_the_login(http: HttpMock, caplog: pyt
 # --- re-authentication ---
 
 
-async def test_a_transient_failure_retries_on_the_same_session(
-    http: HttpMock, transport: AsyncPasswordTransport
-) -> None:
+async def test_a_transient_failure_retries_on_the_same_session(http: HttpMock, transport: PasswordTransport) -> None:
     http.add("GET", APPLIANCES_URL, status=500, json={"error": "boom"}, repeat=False)
     http.add("GET", APPLIANCES_URL, json=[])
     stub_full_login(http)
@@ -251,7 +269,7 @@ async def test_a_transient_failure_retries_on_the_same_session(
     assert http.urls() == [APPLIANCES_URL, APPLIANCES_URL]
 
 
-async def test_a_persistent_failure_logs_in_again_once(http: HttpMock, transport: AsyncPasswordTransport) -> None:
+async def test_a_persistent_failure_logs_in_again_once(http: HttpMock, transport: PasswordTransport) -> None:
     http.add("GET", APPLIANCES_URL, status=500, repeat=False)
     http.add("GET", APPLIANCES_URL, status=500, repeat=False)
     http.add("GET", APPLIANCES_URL, json=[])
@@ -286,7 +304,7 @@ async def test_the_retry_backoff_waits_between_attempts(http: HttpMock, no_sleep
     await t.close()
 
 
-async def test_a_command_at_the_cap_is_not_retried(http: HttpMock, transport: AsyncPasswordTransport) -> None:
+async def test_a_command_at_the_cap_is_not_retried(http: HttpMock, transport: PasswordTransport) -> None:
     command_url = COMMAND_URL.format("AC1")
     http.add("PUT", command_url, json={"error": "cas_3403"}, status=429)
     stub_full_login(http)
@@ -298,7 +316,7 @@ async def test_a_command_at_the_cap_is_not_retried(http: HttpMock, transport: As
 
 
 async def test_a_command_retried_after_logging_in_carries_the_new_session(
-    http: HttpMock, transport: AsyncPasswordTransport
+    http: HttpMock, transport: PasswordTransport
 ) -> None:
     command_url = COMMAND_URL.format("AC1")
     http.add("PUT", command_url, status=401, repeat=False)
@@ -353,7 +371,7 @@ async def test_concurrent_failures_log_in_again_once(http: HttpMock, monkeypatch
 
 
 async def test_malformed_records_are_skipped_by_id(
-    http: HttpMock, transport: AsyncPasswordTransport, caplog: pytest.LogCaptureFixture
+    http: HttpMock, transport: PasswordTransport, caplog: pytest.LogCaptureFixture
 ) -> None:
     http.add("GET", APPLIANCES_URL, json=[{"applianceId": "BROKEN", "secret": "x"}, {"capabilities": "x"}])
 
@@ -372,7 +390,7 @@ async def test_a_list_that_is_not_a_list_fails(http: HttpMock) -> None:
 
 
 async def test_capabilities_are_read_once_and_copied_into_every_fetch(
-    http: HttpMock, transport: AsyncPasswordTransport
+    http: HttpMock, transport: PasswordTransport
 ) -> None:
     capabilities = {"mode": {"access": "readwrite"}}
     http.add("GET", APPLIANCES_URL, json=[LEGACY_AC])
@@ -389,7 +407,7 @@ async def test_capabilities_are_read_once_and_copied_into_every_fetch(
 
 @pytest.mark.parametrize(("status", "asked_again"), [(404, False), (405, False), (400, False), (500, True)])
 async def test_a_failed_capabilities_read_is_retried_only_when_it_may_pass(
-    http: HttpMock, transport: AsyncPasswordTransport, status: int, asked_again: bool
+    http: HttpMock, transport: PasswordTransport, status: int, asked_again: bool
 ) -> None:
     http.add("GET", APPLIANCES_URL, json=[LEGACY_AC])
     http.add("GET", CAPABILITIES_URL.format("AC-LEGACY-1"), status=status)
@@ -404,7 +422,7 @@ async def test_a_failed_capabilities_read_is_retried_only_when_it_may_pass(
 
 
 async def test_a_capabilities_answer_that_is_not_an_object_leaves_them_unknown(
-    http: HttpMock, transport: AsyncPasswordTransport
+    http: HttpMock, transport: PasswordTransport
 ) -> None:
     http.add("GET", APPLIANCES_URL, json=[LEGACY_AC])
     http.add("GET", CAPABILITIES_URL.format("AC-LEGACY-1"), json=["not", "an", "object"])
@@ -415,7 +433,7 @@ async def test_a_capabilities_answer_that_is_not_an_object_leaves_them_unknown(
 
 
 async def test_a_record_that_carries_capabilities_is_left_as_it_is(
-    http: HttpMock, transport: AsyncPasswordTransport
+    http: HttpMock, transport: PasswordTransport
 ) -> None:
     record = json.loads(json.dumps(LEGACY_AC))
     record["applianceData"]["capabilities"] = {"own": {}}
@@ -481,7 +499,7 @@ async def test_a_429_gives_up_after_the_last_retry(
     ],
 )
 async def test_bodies_are_parsed_as_the_sync_transport_parses_them(
-    http: HttpMock, transport: AsyncPasswordTransport, body: bytes, headers: dict[str, str] | None, expected: object
+    http: HttpMock, transport: PasswordTransport, body: bytes, headers: dict[str, str] | None, expected: object
 ) -> None:
     http.add("GET", USERS_CURRENT_URL, body=body, headers=headers)
 
@@ -491,7 +509,7 @@ async def test_bodies_are_parsed_as_the_sync_transport_parses_them(
     )
 
 
-async def test_a_body_that_is_not_json_fails(http: HttpMock, transport: AsyncPasswordTransport) -> None:
+async def test_a_body_that_is_not_json_fails(http: HttpMock, transport: PasswordTransport) -> None:
     http.add("GET", USERS_CURRENT_URL, body=b"<html>")
 
     with pytest.raises(FrigidaireException) as exc_info:
@@ -565,4 +583,4 @@ def test_repr_hides_the_password() -> None:
 
 
 def test_the_module_imports_no_requests() -> None:
-    assert "requests" not in vars(async_transport)
+    assert "requests" not in vars(transport_module)

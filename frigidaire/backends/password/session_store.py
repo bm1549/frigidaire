@@ -11,7 +11,7 @@ import logging
 import threading
 from typing import Protocol
 
-# Named for the 1.x import path, which stays as an alias, so existing log filters keep matching.
+# Kept from 1.x, so existing log filters keep matching.
 _LOGGER = logging.getLogger("frigidaire.session_store")
 
 
@@ -24,7 +24,8 @@ class SessionStore(Protocol):
 
 
 class JsonFileSessionStore:
-    """Stores the session in a small JSON file. Writes are serialised across threads."""
+    """Stores the session in a small JSON file. Writes are serialised across threads, as the backend
+    calls the store from worker threads."""
 
     def __init__(self, path: str) -> None:
         self._path = path

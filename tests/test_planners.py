@@ -1,8 +1,7 @@
 """The command planners encode the protocol quirks so callers do not have to.
 
-Every command sequence is tested once, here, with no client: a plan is what both clients send,
-one request per component, in order. ``test_client.py`` and ``tests/password/test_sync_client.py``
-check that each client sends exactly these plans.
+Every command sequence is tested once, here, with no client: a plan is what the client sends,
+one request per component, in order. ``test_client.py`` checks that it sends exactly these plans.
 """
 
 from __future__ import annotations

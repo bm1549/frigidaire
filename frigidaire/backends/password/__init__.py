@@ -1,10 +1,8 @@
 """The email-and-password backend: today's Frigidaire 2.0 app login, on aiohttp.
 
 Everything specific to this sign-in method lives in this package: the Gigya login, the session
-store, the active-session cap handling, write throttling and the re-authentication lock, plus the
-synchronous ``Frigidaire`` client of 1.x (``sync_client.py``) and its ``FakeFrigidaire``
-(``testing.py``). Shared code never imports from it, so it can be deleted without touching
-anything else.
+store, the active-session cap handling, write throttling and the re-authentication lock. Shared
+code never imports from it, so it can be deleted without touching anything else.
 """
 
 from __future__ import annotations
@@ -15,7 +13,6 @@ from typing import TYPE_CHECKING
 
 from ...exceptions import FrigidaireException
 from ..base import CommandValue, ConnectionCallback, Record, RecordCallback
-from .async_transport import AsyncPasswordTransport
 from .session_store import JsonFileSessionStore, SessionStore
 from .transport import PasswordTransport
 
@@ -24,19 +21,19 @@ if TYPE_CHECKING:
 
     from ..base import Backend
 
-__all__ = ["AsyncPasswordTransport", "JsonFileSessionStore", "PasswordBackend", "PasswordTransport", "SessionStore"]
+__all__ = ["JsonFileSessionStore", "PasswordBackend", "PasswordTransport", "SessionStore"]
 
 
 class PasswordBackend:
     """Signs in with the account's email and password, and polls; there is no live stream.
 
-    Runs :class:`AsyncPasswordTransport` on the event loop: no request blocks or uses a thread.
+    Runs :class:`PasswordTransport` on the event loop: no request blocks or uses a thread.
     :meth:`connect` logs in (reusing a still-valid stored session); the other methods connect
     first if that has not happened yet.
 
     ``session`` is the aiohttp session to send requests on; the backend never closes a session it
-    was given. Without one it opens its own and closes it in :meth:`close`. The other keyword
-    arguments are those of the sync :class:`PasswordTransport`; see it for the defaults.
+    was given. Without one it opens its own and closes it in :meth:`close`. The keyword arguments
+    are those of :class:`PasswordTransport`; see it for the defaults.
     """
 
     supports_live_updates = False
@@ -66,7 +63,7 @@ class PasswordBackend:
         # A new transport per login attempt until one succeeds, as when the transport logged in
         # in its constructor: a failed first connect leaves nothing behind.
         self._new_transport = functools.partial(
-            AsyncPasswordTransport,
+            PasswordTransport,
             username,
             password,
             session=session,
@@ -84,14 +81,14 @@ class PasswordBackend:
             session_max_retries=session_max_retries,
             session_retry_backoff=session_retry_backoff,
         )
-        self._transport: AsyncPasswordTransport | None = None
+        self._transport: PasswordTransport | None = None
         self._connect_lock = asyncio.Lock()
 
     def __repr__(self) -> str:
         return f"PasswordBackend(username={self.username!r})"
 
     @property
-    def transport(self) -> AsyncPasswordTransport | None:
+    def transport(self) -> PasswordTransport | None:
         """The signed-in transport, or ``None`` before :meth:`connect`."""
         return self._transport
 
@@ -108,7 +105,7 @@ class PasswordBackend:
                 raise
             self._transport = transport
 
-    async def _connected(self) -> AsyncPasswordTransport:
+    async def _connected(self) -> PasswordTransport:
         if self._transport is None:
             await self.connect()
         assert self._transport is not None

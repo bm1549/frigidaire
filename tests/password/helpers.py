@@ -6,18 +6,14 @@ import base64
 import inspect
 import json
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any
 from unittest import mock
 
-import responses
 from aiohttp import ClientResponse
 from aioresponses import aioresponses
 
-from frigidaire.backends.password.async_transport import _SCOPED_ASYNC_REAUTH_LOCKS
-from frigidaire.backends.password.sync_client import Frigidaire
-from frigidaire.backends.password.transport import _SCOPED_LIMITERS, _SCOPED_REAUTH_LOCKS, PasswordTransport
-
-_T = TypeVar("_T", bound=PasswordTransport)
+from frigidaire.backends.password.rate_limit import SCOPED_LIMITERS
+from frigidaire.backends.password.transport import _SCOPED_REAUTH_LOCKS
 
 # Default kwargs that disable rate limiting and 429 retries — tests should
 # spread these into PasswordTransport() and PasswordBackend() constructors so they run instantly.
@@ -42,41 +38,8 @@ FAKE_SESSION_SECRET = base64.b64encode(b"\x00" * 16).decode()
 
 def reset_scoped_state() -> None:
     """Forget every account's rate limiter and re-auth lock, so neither leaks across tests."""
-    _SCOPED_LIMITERS.clear()
+    SCOPED_LIMITERS.clear()
     _SCOPED_REAUTH_LOCKS.clear()
-    _SCOPED_ASYNC_REAUTH_LOCKS.clear()
-
-
-def make_authenticated_client(**overrides: object) -> PasswordTransport:
-    """A password transport that skips the full auth flow by presenting a valid session_key.
-
-    Rate limiting and 429 retries are disabled by default to keep tests fast and deterministic;
-    callers exercising those features can pass them via overrides.
-
-    Caller must be inside @responses.activate so the test_connection() GET is intercepted.
-    """
-    return _authenticated(PasswordTransport, overrides)
-
-
-def make_sync_client(**overrides: object) -> Frigidaire:
-    """The same, for the synchronous ``Frigidaire`` client."""
-    return _authenticated(Frigidaire, overrides)
-
-
-def _authenticated(cls: type[_T], overrides: dict[str, object]) -> _T:
-    responses.add(responses.GET, USERS_CURRENT_URL, json={"id": "x"}, status=200)
-    kwargs: dict[str, object] = {
-        "username": "u",
-        "password": "p",
-        "session_key": "valid-key",
-        "regional_base_url": REGIONAL_URL,
-        **NO_RATE_LIMIT,
-        **overrides,
-    }
-    return cls(**kwargs)  # type: ignore[arg-type]
-
-
-# --- the async backend, on aiohttp ---
 
 
 # aioresponses 0.7.9 builds responses without the stream_writer that aiohttp 3.14 requires.
@@ -106,7 +69,7 @@ class Call:
 
 @dataclass
 class HttpMock:
-    """``aioresponses`` with every request logged in order, for the async password backend.
+    """``aioresponses`` with every request logged in order.
 
     A response added with ``repeat=False`` answers once, so a URL can be given a sequence of
     answers; with the default ``repeat=True`` it answers every request, and the first one added
@@ -167,7 +130,7 @@ LOGIN_URLS = [
 
 
 def stub_full_login(http: HttpMock, final_token: str = "FINAL-ACCESS-TOKEN", *, repeat: bool = True) -> None:
-    """The happy-path login chain, as ``test_authenticate._stub_full_auth`` sets it up for ``responses``."""
+    """The happy-path login chain: each of the six steps answers with what the next one needs."""
     http.add("POST", LOGIN_URLS[0], json={"accessToken": "temp-bootstrap-token"}, repeat=repeat)
     http.add(
         "GET",
