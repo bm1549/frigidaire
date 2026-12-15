@@ -6,8 +6,9 @@ from collections.abc import Iterator
 
 import pytest
 import responses
+from aioresponses import aioresponses
 
-from tests.password.helpers import reset_scoped_state
+from tests.password.helpers import HttpMock, reset_scoped_state
 
 
 @pytest.fixture(autouse=True)
@@ -17,15 +18,14 @@ def _reset_scoped_state() -> None:
 
 
 @pytest.fixture
-def http_mock() -> Iterator[None]:
-    """Activate ``responses``' default mock for async tests, where ``@responses.activate`` does not fit.
+def http() -> Iterator[HttpMock]:
+    """Mock aiohttp for the async password backend; nothing reaches the network."""
+    with aioresponses() as mock:
+        yield HttpMock(mock)
 
-    The mock patches ``requests`` process-wide, so it also covers calls the password backend makes
-    from worker threads.
-    """
-    responses.start()
-    try:
+
+@pytest.fixture
+def no_requests() -> Iterator[None]:
+    """Fail any request made through ``requests``: the async backend must not use it."""
+    with responses.RequestsMock(assert_all_requests_are_fired=False):
         yield
-    finally:
-        responses.stop()
-        responses.reset()

@@ -57,11 +57,14 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`PasswordBackend` takes the same arguments as the sync client. It runs the same blocking HTTP code
-on a worker thread, so it never stalls the event loop, and it shares each account's write
-throttle and re-authentication lock with any sync client in the same process. It has no live
-updates: poll `get_appliances()`, or `refresh(appliance)` for one appliance. `client.listen()`
-raises `NotImplementedError` on it.
+`PasswordBackend` takes the same arguments as the sync client, plus `session`: an
+`aiohttp.ClientSession` to send its requests on (an application such as Home Assistant passes its
+own). It never closes a session it is given; without one, it opens its own and closes it in
+`client.close()`. It is fully async on aiohttp: it puts the same requests on the wire as the sync
+client, and only the session store's file reads and writes run on a worker thread. It shares each
+account's write throttle with any sync client in the same process. It has no live updates: poll
+`get_appliances()`, or `refresh(appliance)` for one appliance. `client.listen()` raises
+`NotImplementedError` on it.
 
 ## API key sign-in (beta)
 

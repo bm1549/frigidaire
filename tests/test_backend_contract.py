@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -42,12 +42,15 @@ FACTORIES: dict[str, CaseFactory] = {
 
 
 @pytest.fixture(params=list(FACTORIES))
-def case(request: pytest.FixtureRequest) -> Iterator[Case]:
+async def case(request: pytest.FixtureRequest) -> AsyncIterator[Case]:
     built = FACTORIES[request.param]()
     try:
         yield built
     finally:
-        built.cleanup()
+        try:
+            await built.backend.close()  # closing twice is allowed, and releases what a test left open
+        finally:
+            built.cleanup()
 
 
 async def test_implements_the_protocol(case: Case) -> None:
