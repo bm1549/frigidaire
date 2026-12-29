@@ -22,7 +22,7 @@ jobs:
       uses: "WyriHaximus/github-action-get-previous-tag@v2"
     - name: 'Get next minor version'
       id: semvers
-      uses: "WyriHaximus/github-action-next-semvers@v1.2.1"
+      uses: "WyriHaximus/github-action-next-semvers@v1.3.0"
       with:
         version: ${{ steps.previoustag.outputs.tag }}
     # Patch by default. Put [major] or [minor] in the merge commit subject for a larger bump.
